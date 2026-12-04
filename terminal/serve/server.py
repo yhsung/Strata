@@ -334,6 +334,7 @@ from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
+from serve import qwen4mlx_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -1240,25 +1241,47 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+        def done_int(v, default=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                try:
+                    x = float(v)
+                    return int(x) if math.isfinite(x) and x.is_integer() else default
+                except (TypeError, ValueError, OverflowError):
+                    return default
+        def done_float(v, default=0.0):
+            try:
+                return float(v)
+            except (TypeError, ValueError, OverflowError):
+                return default
+        self.last = {"generated": done_int(f[1] if len(f) > 1 else 0),
+                     "prompt_tokens": done_int(f[2] if len(f) > 2 else 0),
+                     "prompt_ms": done_float(f[3] if len(f) > 3 else 0),
+                     "decode_ms": done_float(f[4] if len(f) > 4 else 0),
+                     "finish": f[5] if len(f) > 5 else "cancel"}
+        if len(f) >= 9:
+            self.last.update(drafts_accepted=done_int(f[6]), drafts_offered=done_int(f[7]), reused=done_int(f[8]))
+        if len(f) >= 11:
+            self.last.update(hits=done_int(f[9]), lookups=done_int(f[10]))
+        if len(f) >= 14:
+            self.last.update(ram_blobs=done_int(f[11]), file_blobs=done_int(f[12]), file_mb=done_float(f[13]))
+        if len(f) >= 15:
+            self.last.update(prompt_read=done_int(f[14]))
+        if len(f) >= 16:
+            self.last.update(offloaded=done_int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
-                try:
-                    self.last[key] = int(value)
-                except ValueError:
-                    pass
+            if not eq:
+                continue
+            if key == "chunk":
+                x = done_int(value, default=-1)
+                if x is not None and x > 0:
+                    self.last[key] = x
+            elif key == "experts_streamed":
+                x = done_int(value, default=-1)
+                if x is not None and x >= 0:
+                    self.last[key] = x
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -5434,6 +5457,8 @@ class Service:
             on = bool(tk["enable_thinking"])
             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
             return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=on)
+        if self.model_arch == "qwen4_moe":                # Qwen4-35B-A3B: its template reads reasoning_effort xhigh | high | low | off (serve/qwen4mlx_dialect.py); effort_end's tail turn is Flash-Next wording and never applies
+            return self.template.render(messages, tools=tools, **qwen4mlx_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -8267,6 +8292,10 @@ def make_handler(svc: Service):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+            except GeneratorExit:
+                self._note(outcome="disconnected")
+                svc.note_client_disconnect(cancel)
+                chunks.close()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -9134,6 +9163,36 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         except Exception:                               # noqa: BLE001
             pass
     return (tpath / "vocab.json").exists()
+def load_serve_tokenizer(cfg: dict, tpath: Path):
+    """Load the live serve tokenizer. Qwen4-35B-A3B uses its dialect pack so
+    reserved checkpoint-vocab ids decode as empty; all other families keep the
+    existing direct vocab.json/merges.txt/token_type.json construction."""
+    if isinstance(cfg, dict) and cfg.get("arch") == "qwen4_moe":
+        return qwen4mlx_dialect.load_pack_tokenizer(tpath)
+    import json
+    import strata_tokenizer as ST
+    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+    size = max(vocab.values()) + 1 if vocab else 0
+    if size <= 0:
+        raise ValueError("generic tokenizer pack has a missing or empty vocabulary")
+    if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 or i >= size for i in vocab.values()):
+        raise ValueError("generic tokenizer pack has invalid vocabulary ids")
+    tokens = [None] * size
+    for text, i in vocab.items():
+        tokens[i] = text
+    hole = next((i for i, text in enumerate(tokens) if text is None), None)
+    if hole is not None:
+        raise ValueError(f"generic tokenizer pack has a hole at vocabulary id {hole}; missing slots are not permitted")
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    if not isinstance(types, list) or len(types) != size:
+        raise ValueError(f"generic tokenizer pack has missing or mismatched token_type entries (expected {size}, got {len(types) if isinstance(types, list) else 'non-list'})")
+    try:
+        tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        tcfg = {}
+    return ST.Tokenizer([str(t) for t in tokens], merges, types,
+                        tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
 
 
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
@@ -9355,18 +9414,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        try:                                            # the pack's pre-tokenizer name and special ids
-            tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+            tok = load_serve_tokenizer(cfg, tpath)
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
@@ -9499,11 +9548,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "qwen4mlx" if svc.model_arch == "qwen4_moe" else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.model_arch == "qwen4_moe":               # Qwen4-35B-A3B: the Qwen spelling is already the model's own (serve/qwen4mlx_dialect.py)
+            svc._force_text = qwen4mlx_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
@@ -9548,10 +9599,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     from serve.keepawake import KeepAwake
     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
-        try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
-        except ValueError as e:
-            raise SystemExit(f"[strata] config {e}")
+        if (cfg.get("arch") or "") == "qwen4_moe":      # Qwen4-35B-A3B: xhigh | high | low | off (serve/qwen4mlx_dialect.py), not the Qwen none/low/medium/high words
+            try:
+                svc.config_effort = qwen4mlx_dialect.normalize_effort(cfg["reasoning_effort"])
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}") from None
+        else:
+            try:
+                svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
         if svc.config_effort:
             print(f"[strata] thinking level: {svc.config_effort} (reasoning_effort in the config; a request, or the "
                   "Chat settings shared with other apps, can set its own)", flush=True)

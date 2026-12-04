@@ -28,6 +28,7 @@ td.log
 # created by terminal/setup.py on the user's machine
 /terminal/.venv/
 /.venv/
+/terminal/.venv-qwen4mlx/
 /terminal/build/
 /build/
 /engine/third_party/llama.cpp

@@ -41,7 +41,7 @@ target_compile_definitions(mtl_rt PRIVATE
 target_link_libraries(mtl_rt PUBLIC "-framework Metal" "-framework Foundation")
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
-list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_prompt_gemm_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_mtp_test.cpp)
+list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_stream_engine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_serve_batch_vision_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_prompt_gemm_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/q36_mtp_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_affine_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_reader_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_gemv_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_layers_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_moe_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_ple_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4mlx_engine_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -233,3 +233,54 @@ add_test(NAME q36_prompt_gemm_test COMMAND q36_prompt_gemm_test)
 add_executable(q36_mtp_test tests/q36_mtp_test.cpp)
 target_link_libraries(q36_mtp_test PRIVATE strata_q36_metal mtl_rt)
 add_test(NAME q36_mtp_test COMMAND q36_mtp_test)
+set(QWEN4MLX_MODEL_DIR "/Volumes/Samsung980/hf-home/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit/snapshots/a24adf00bacd9ff46c46471bc98c6985fca48b9d" CACHE PATH "Qwen4-35B-A3B-MLX safetensors snapshot")
+add_executable(qwen4mlx_affine_test tests/qwen4mlx_affine_test.cpp src/qwen4mlx/affine.cpp)
+target_include_directories(qwen4mlx_affine_test PRIVATE src)
+target_link_libraries(qwen4mlx_affine_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_affine_test COMMAND qwen4mlx_affine_test)
+
+add_executable(qwen4mlx_reader_test tests/qwen4mlx_reader_test.cpp src/qwen4mlx/safetensors.cpp src/qwen4mlx/affine.cpp)
+target_include_directories(qwen4mlx_reader_test PRIVATE src ${STRATA_ROOT}/src)
+target_compile_definitions(qwen4mlx_reader_test PRIVATE QWEN4MLX_TEST_MODEL_DIR="${QWEN4MLX_MODEL_DIR}")
+target_link_libraries(qwen4mlx_reader_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_reader_test COMMAND qwen4mlx_reader_test)
+add_executable(qwen4mlx_gemv_test tests/qwen4mlx_gemv_test.cpp src/qwen4mlx/affine.cpp src/qwen4mlx/gemv.cpp)
+target_include_directories(qwen4mlx_gemv_test PRIVATE src)
+target_compile_definitions(qwen4mlx_gemv_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(qwen4mlx_gemv_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_gemv_test COMMAND qwen4mlx_gemv_test)
+add_executable(qwen4mlx_layers_test tests/qwen4mlx_layers_test.cpp)
+target_compile_definitions(qwen4mlx_layers_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(qwen4mlx_layers_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_layers_test COMMAND qwen4mlx_layers_test)
+
+add_library(strata_qwen4mlx_metal STATIC
+  src/qwen4mlx/qwen4mlx_metal.cpp
+  src/qwen4mlx/safetensors.cpp
+  src/qwen4mlx/affine.cpp
+  src/qwen4mlx/gemv.cpp)
+target_include_directories(strata_qwen4mlx_metal PUBLIC src ${STRATA_ROOT}/src)
+target_compile_definitions(strata_qwen4mlx_metal PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(strata_qwen4mlx_metal PRIVATE STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+target_link_libraries(strata_qwen4mlx_metal PUBLIC mtl_rt)
+
+add_executable(strata-qwen4mlx-metal src/qwen4mlx/qwen4mlx_metal_main.cpp src/qwen4mlx/qwen4mlx_serve.cpp)
+target_include_directories(strata-qwen4mlx-metal PRIVATE src)
+target_compile_definitions(strata-qwen4mlx-metal PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(strata-qwen4mlx-metal PRIVATE strata_qwen4mlx_metal)
+
+add_executable(qwen4mlx_engine_test tests/qwen4mlx_engine_test.cpp)
+target_compile_definitions(qwen4mlx_engine_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}" QWEN4MLX_TEST_MODEL_DIR="${QWEN4MLX_MODEL_DIR}")
+target_include_directories(qwen4mlx_engine_test PRIVATE src)
+target_link_libraries(qwen4mlx_engine_test PRIVATE strata_qwen4mlx_metal mtl_rt)
+add_test(NAME qwen4mlx_engine_test COMMAND qwen4mlx_engine_test)
+
+add_executable(qwen4mlx_moe_test tests/qwen4mlx_moe_test.cpp)
+target_compile_definitions(qwen4mlx_moe_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(qwen4mlx_moe_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_moe_test COMMAND qwen4mlx_moe_test)
+
+add_executable(qwen4mlx_ple_test tests/qwen4mlx_ple_test.cpp)
+target_compile_definitions(qwen4mlx_ple_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(qwen4mlx_ple_test PRIVATE mtl_rt)
+add_test(NAME qwen4mlx_ple_test COMMAND qwen4mlx_ple_test)
