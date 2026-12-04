@@ -487,10 +487,9 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
     const Tensor* conv_w = reader.find(p + "conv1d.weight");
     std::vector<float> conv(8192);
     for (size_t d = 0; d < 8192; ++d) {
-        float v = normed[d] * tensor_float(conv_w, d * 4 + 3);
-        v = std::fma(ple_state[d * 9 + 6], tensor_float(conv_w, d * 4), v);
-        v = std::fma(ple_state[d * 9 + 7], tensor_float(conv_w, d * 4 + 1), v);
-        v = std::fma(ple_state[d * 9 + 8], tensor_float(conv_w, d * 4 + 2), v);
+        const float w4[4] = {tensor_float(conv_w, d * 4), tensor_float(conv_w, d * 4 + 1),
+                             tensor_float(conv_w, d * 4 + 2), tensor_float(conv_w, d * 4 + 3)};
+        const float v = ple_short_conv_tap(&ple_state[d * 9], normed[d], w4);
         conv[d] = v / (1.0f + std::exp(-v));
     }
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/ple_conv.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(conv.data()), conv.size() * sizeof(float));
@@ -524,6 +523,10 @@ void hyper_branch_cpu(Reader& reader, const std::string& prefix, const std::vect
     inject.resize(4);
     for (size_t s = 0; s < 4; ++s) inject[s] = 2.0f / (1.0f + std::exp(-(down[256 + s] / 4.0f)));
 }
+}
+
+float ple_short_conv_tap(const float* state9, float x, const float* w4) {
+    return w4[0] * state9[0] + w4[1] * state9[3] + w4[2] * state9[6] + w4[3] * x;
 }
 
 struct Qwen4MlxMetalEngine::Impl {
@@ -666,8 +669,12 @@ bool Qwen4MlxMetalEngine::forward_chunk(const int32_t* tokens, size_t count,
         if (impl_->ple_history.size() > 2) impl_->ple_history.erase(impl_->ple_history.begin());
         hyper_cpu(*impl_->reader, "model.hyper_connection_mixer", h, false);
         if (stage_dir) std::ofstream(std::string(stage_dir) + "/final_mixer.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
-        gemv_cpu(*impl_->reader, "lm_head", h.data(), 2048, 248320, impl_->logits.as<float>());
-        if (stage_dir) std::ofstream(std::string(stage_dir) + "/lm_head.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(impl_->logits.as<float>()), 248320 * sizeof(float));
+        // Only the final position's logits are observable (forward_chunk returns
+        // the last token's logits); skip the 248320-wide head on prefill tokens.
+        if (t + 1 == count) {
+            gemv_cpu(*impl_->reader, "lm_head", h.data(), 2048, 248320, impl_->logits.as<float>());
+            if (stage_dir) std::ofstream(std::string(stage_dir) + "/lm_head.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(impl_->logits.as<float>()), 248320 * sizeof(float));
+        }
     }
     impl_->position += count;
     logits = impl_->logits.as<float>();

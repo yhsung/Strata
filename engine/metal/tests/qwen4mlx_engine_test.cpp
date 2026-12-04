@@ -27,6 +27,13 @@ int main() {
             check(rows[h] == reference[h], "PLE per-head direct reference row");
         }
 
+        {
+            const float state9[9] = {1,2,3,4,5,6,7,8,9};
+            const float w4[4] = {1,1,1,1};
+            const float got = qwen4mlx::ple_short_conv_tap(state9, 10.0f, w4);
+            check(std::abs(got - 22.0f) < 1e-6f, "PLE dilated taps use state 0/3/6 plus x");
+        }
+
 #ifdef QWEN4MLX_TEST_MODEL_DIR
         std::string reader_error;
         auto reader = qwen4mlx::Reader::open(QWEN4MLX_TEST_MODEL_DIR, &reader_error);

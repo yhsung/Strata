@@ -10,6 +10,10 @@ namespace qwen4mlx {
 
 std::vector<uint64_t> ple_ngram_rows(const int32_t* tokens, size_t count, int32_t eos_token = 248044);
 
+// PLE depthwise short-conv tap: Conv1d(kernel=4, dilation=3) over the 9-entry
+// chronological ring plus current x -> w0*state[0] + w1*state[3] + w2*state[6] + w3*x.
+float ple_short_conv_tap(const float* state9, float x, const float* w4);
+
 class Qwen4MlxMetalEngine {
 public:
     Qwen4MlxMetalEngine();
