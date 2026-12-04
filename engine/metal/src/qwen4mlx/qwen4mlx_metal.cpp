@@ -429,7 +429,7 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
              const int32_t* history, size_t history_count, std::vector<float>& ple_state) {
     const std::string p = "model.layers." + std::to_string(layer) + ".ple.";
     const auto rows = ple_ngram_rows(history, history_count, 248046);
-    std::vector<float> emb(4096);
+    std::vector<float> emb(2048);
     for (size_t head = 0; head < 16; ++head) {
         const std::string t = p + "ple_embedding.ngram_embedding." + std::to_string(head);
         const Tensor* w = reader.find(t + ".weight");
@@ -441,11 +441,11 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
         const uint16_t* sp = reinterpret_cast<const uint16_t*>(s->data) + row * 2;
         const uint16_t* bp = reinterpret_cast<const uint16_t*>(b->data) + row * 2;
         const auto values = affine::dequant(wp, sp, bp, ScaleType::BF16, 4, 64, 128);
-        std::copy(values.begin(), values.end(), emb.begin() + head * 256);
+        std::copy(values.begin(), values.end(), emb.begin() + head * 128);
     }
     std::vector<float> key(8192), value(2048), query(8192);
-    gemv_cpu(reader, p + "key_proj", emb.data(), 4096, 8192, key.data());
-    gemv_cpu(reader, p + "value_proj", emb.data(), 4096, 2048, value.data());
+    gemv_cpu(reader, p + "key_proj", emb.data(), 2048, 8192, key.data());
+    gemv_cpu(reader, p + "value_proj", emb.data(), 2048, 2048, value.data());
     const Tensor* nk = reader.find(p + "norm_key.weight");
     const Tensor* nq = reader.find(p + "norm_query.weight");
     rms_group_cpu(key.data(), nk, key.data(), 4, 2048, 1e-6f);

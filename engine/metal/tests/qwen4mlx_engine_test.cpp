@@ -35,13 +35,13 @@ int main() {
         const qwen4mlx::Tensor* ple_scales = reader->find("model.layers.1.ple.ple_embedding.ngram_embedding.0.scales");
         const qwen4mlx::Tensor* ple_biases = reader->find("model.layers.1.ple.ple_embedding.ngram_embedding.0.biases");
         check(ple_weight && ple_scales && ple_biases, "real PLE checkpoint tensors present");
-        const uint64_t row = rows[0];
-        const uint32_t* packed = reinterpret_cast<const uint32_t*>(ple_weight->data) + row * 16;
-        const uint16_t* scales = reinterpret_cast<const uint16_t*>(ple_scales->data) + row * 2;
-        const uint16_t* biases = reinterpret_cast<const uint16_t*>(ple_biases->data) + row * 2;
-        const auto ple_values = qwen4mlx::affine::dequant(packed, scales, biases,
-                                                          qwen4mlx::ScaleType::BF16, 4, 64, 128);
-        check(ple_values.size() == 128 && std::isfinite(ple_values[0]), "real PLE row dequantizes finitely");
+        check(ple_weight->shape == std::vector<uint64_t>{10000019,16}, "PLE per-head weight has head_dim128 layout");
+        const qwen4mlx::Tensor* key_proj = reader->find("model.layers.1.ple.key_proj.weight");
+        const qwen4mlx::Tensor* value_proj = reader->find("model.layers.1.ple.value_proj.weight");
+        const qwen4mlx::Tensor* conv_w = reader->find("model.layers.1.ple.conv1d.weight");
+        check(key_proj && key_proj->shape == std::vector<uint64_t>{8192,512}, "PLE key_proj checkpoint shape");
+        check(value_proj && value_proj->shape == std::vector<uint64_t>{2048,512}, "PLE value_proj checkpoint shape");
+        check(conv_w && conv_w->shape == std::vector<uint64_t>{8192,4,1}, "PLE conv weight checkpoint shape");
 #endif
 #ifdef QWEN4MLX_TEST_MODEL_DIR
         qwen4mlx::Qwen4MlxMetalEngine engine;
