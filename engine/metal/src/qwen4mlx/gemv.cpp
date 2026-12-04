@@ -20,7 +20,7 @@ mtl::Dispatch dispatch_gemv(const mtl::Pipeline& pipeline, const mtl::Buffer& pa
     d.args = {mtl::Arg::B(packed, packed_offset), mtl::Arg::B(scales, scales_offset),
               mtl::Arg::B(biases, biases_offset), mtl::Arg::B(input),
               mtl::Arg::B(output), mtl::Arg::V(args)};
-    d.grid[0] = static_cast<uint32_t>(n_out);
+    d.grid[0] = static_cast<uint32_t>((n_out + 31) / 32);
     d.tg[0] = 32;
     return d;
 }

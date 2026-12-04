@@ -19,6 +19,8 @@ inline float q4mlx_to_float(const device uchar* values, uint index, uint type) {
 inline float q4mlx_round_scale(float value, uint type) {
     if (type == 2) {
         uint bits = as_type<uint>(value);
+        if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu))
+            return as_type<float>(((bits >> 16) | 0x40u) << 16);
         bits += 0x7fffu + ((bits >> 16) & 1u);
         return as_type<float>(bits & 0xffff0000u);
     }
