@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 
 
-def dump_logits(model_dir, ids, out, stage_dir=None):
+def dump_logits(model_dir, ids, out, stage_dir=None, incremental=False):
     import mlx.core as mx
     import numpy as np
     from mlx_qwen4_moe import patch_qwen4_moe
@@ -91,6 +91,12 @@ def dump_logits(model_dir, ids, out, stage_dir=None):
             return h
         qwen4_exp.DecoderLayer.__call__ = decoder_stage_call
     if stage_dir:
+        # Stage hooks replicate internals for diagnosis. The manual attention
+        # below is exact only at S=1 (single-token prefill or incremental
+        # decode steps): the out tensor is laid out (B,H,S,D) so head indexing
+        # is valid, and with one query position no causal mask is needed.
+        # Multi-token prefill with stages is not supported (S>1 would need the
+        # reference mask); use --incremental for multi-token stage dumps.
         def attn_stage_call(self, x, mask=None, cache=None):
             B,S,_=x.shape
             kv_cache,idx_cache=(cache[0],cache[1]) if cache is not None else (None,None)
@@ -106,7 +112,7 @@ def dump_logits(model_dir, ids, out, stage_dir=None):
             dump_stage("attn_v",v.reshape(-1,2*256))
             if kv_cache is not None:
                 k,v=kv_cache.update_and_fetch(k,v)
-            out=mx.zeros((B,S,self.n_heads,self.head_dim),dtype=q.dtype)
+            out=mx.zeros((B,self.n_heads,S,self.head_dim),dtype=q.dtype)
             for hh in range(self.n_heads):
                 scores=(q[:,hh,:,None,:]*k[:,hh//8,None,:,:]).sum(axis=-1)/mx.sqrt(mx.array(self.head_dim,dtype=mx.float32))
                 weights=mx.softmax(scores,axis=-1)
@@ -118,15 +124,31 @@ def dump_logits(model_dir, ids, out, stage_dir=None):
             dump_stage("attn_o",result)
             return result
         qwen4_exp.Attention.__call__=attn_stage_call
-    for layer_index, (layer, c) in enumerate(zip(text_model.layers, cache, strict=True)):
-        h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=mx_ids)
-        name = "ple" if layer_index == 1 else "gdn" if layer_index == 2 else "attention_moe" if layer_index == 3 else None
-        if name:
-            dump_stage(name, h)
+    # One-shot prefill reference path (Task 1 artifacts). Skipped in
+    # incremental mode, where the per-step hooked loop below produces both
+    # logits and stage dumps.
+    if not incremental:
+        for layer_index, (layer, c) in enumerate(zip(text_model.layers, cache, strict=True)):
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=mx_ids)
+            name = "ple" if layer_index == 1 else "gdn" if layer_index == 2 else "attention_moe" if layer_index == 3 else None
+            if name:
+                dump_stage(name, h)
 
-    h = text_model.hyper_connection_mixer(h)
-    dump_stage("final_mixer", h)
-    logits = model(mx_ids)
+        h = text_model.hyper_connection_mixer(h)
+        dump_stage("final_mixer", h)
+    # Incremental (decode-style) ground truth: one token per forward with a
+    # persistent cache. The native engine is decode-style (forward_chunk with
+    # KV/GDN/PLE state carried across tokens), so multi-token parity must be
+    # measured against this mode, not one-shot prefill: the pinned reference
+    # itself differs between prefill and decode (fused prefill kernels vs
+    # step kernels). Prefill remains available for Task 1 one-shot artifacts.
+    if incremental:
+        inc_cache = model.make_cache()
+        logits = None
+        for tok in ids:
+            logits = model(mx.array([[tok]], dtype=mx.int32), cache=inc_cache)
+    else:
+        logits = model(mx_ids)
     if isinstance(logits, tuple):
         logits = logits[0]
     if hasattr(logits, "logits"):
@@ -148,11 +170,13 @@ def main(argv=None):
     parser.add_argument("--ids", required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--dump-stages-dir", type=Path)
+    parser.add_argument("--incremental", action="store_true",
+                        help="decode-style ground truth: one token per forward with a persistent cache (matches the native engine); default is one-shot prefill (Task 1 historical artifacts)")
     args = parser.parse_args(argv)
     ids = [int(x) for x in args.ids.split(",")]
     if not ids:
         parser.error("--ids must contain at least one token ID")
-    dump_logits(args.model, ids, args.out, args.dump_stages_dir)
+    dump_logits(args.model, ids, args.out, args.dump_stages_dir, args.incremental)
 
 
 if __name__ == "__main__":

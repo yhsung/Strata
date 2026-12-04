@@ -85,6 +85,64 @@ std::vector<uint64_t> ple_ngram_rows(const int32_t* tokens, size_t count, int32_
     }
     return rows;
 }
+struct Qwen4MlxMetalEngine::Impl {
+    std::unique_ptr<Reader> reader;
+    mtl::Context ctx;
+    int gemv_lib = -1;
+    mtl::Pipeline gemv_pipe;
+    mtl::Pipeline gemv_bf16_pipe;
+    std::unordered_map<std::string, mtl::Buffer> tensors;
+    std::unordered_map<std::string, QuantSpec> specs;
+    mtl::Buffer hidden, logits;
+    mtl::Buffer x_scratch, y_scratch;  // persistent GPU GEMV I/O (shared storage)
+    size_t position = 0;
+    int max_context = 0;
+    std::array<std::vector<float>, 40> gdn_state;
+    std::array<std::vector<float>, 40> gdn_conv;
+    std::array<std::vector<float>, 40> attn_k;
+    std::array<std::vector<float>, 40> attn_v;
+    std::array<std::vector<float>, 40> index_k;
+    std::array<std::vector<float>, 40> ple_conv;
+    std::vector<int32_t> ple_history;
+
+    Impl() {
+        for (size_t l = 0; l < 40; ++l) {
+            gdn_state[l].assign(32 * 128 * 128, 0.0f);
+            gdn_conv[l].assign(8192 * 3, 0.0f);
+            ple_conv[l].assign(8192 * 9, 0.0f);
+        }
+    }
+    mtl::Buffer wrap_tensor(const Tensor& tensor) {
+        const std::string key = tensor.shard + "@" + std::to_string(tensor.file_offset);
+        auto it = tensors.find(key);
+        if (it != tensors.end()) return it->second;
+        const void* base = reader->shard_mapping_base(tensor.shard);
+        if (!base) throw std::runtime_error("missing shard mapping for " + tensor.shard);
+        mtl::Buffer buffer = ctx.wrap_ranges(const_cast<void*>(base),
+                                             {{tensor.file_offset, tensor.file_offset + tensor.bytes}});
+        tensors[key] = buffer;
+        return buffer;
+    }
+    const QuantSpec& spec_for(const std::string& weight_name) {
+        auto it = specs.find(weight_name);
+        if (it != specs.end()) return it->second;
+        return specs.emplace(weight_name, reader->quant_spec(weight_name)).first->second;
+    }
+    // GPU-backed quantized GEMV (q4mlx_gemv handles 4/5/8-bit); direct-dtype
+    // weights fall back to the CPU reference loop. Offsets are byte offsets
+    // into the per-tensor wrap_ranges binding (BO() resolves the chunk).
+    static void direct_dot(const Tensor* w, const float* x, size_t nin, size_t nout, float* y);
+    void gemv(const std::string& name, const float* x, size_t nin, size_t nout, float* y);
+    void stacked_gemv(const std::string& name, size_t expert,
+                      const float* x, size_t nin, size_t nout, float* y);
+    ~Impl() {
+        for (auto& entry : tensors) ctx.free(entry.second);
+        ctx.free(hidden);
+        ctx.free(logits);
+        ctx.free(x_scratch);
+        ctx.free(y_scratch);
+    }
+};
 namespace {
 float f16_to_float(uint16_t raw) {
     _Float16 half;
@@ -123,68 +181,6 @@ void rope_cpu(float* x, size_t heads, size_t head_dim, size_t rotary_dim, size_t
         }
     }
 }
-void gemv_cpu(Reader& reader, const std::string& name, const float* x, size_t nin, size_t nout, float* y) {
-    const Tensor* w = reader.find(name);
-    std::string weight_name = name;
-    if (!w) {
-        weight_name = name + ".weight";
-        w = reader.find(weight_name);
-    }
-    if (!w) throw std::runtime_error("missing tensor: " + name);
-    if (w->dtype != "U32") {
-        for (size_t r = 0; r < nout; ++r) {
-            float sum = 0.0f;
-            for (size_t i = 0; i < nin; ++i) sum = std::fma(tensor_float(w, r * nin + i), x[i], sum);
-            y[r] = sum;
-        }
-        return;
-    }
-    std::string base = weight_name;
-    if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.erase(base.size() - 7);
-    const Tensor* s = reader.find(base + ".scales");
-    const Tensor* b = reader.find(base + ".biases");
-    if (!s || !b) throw std::runtime_error("missing quant scale/bias: " + name);
-    QuantSpec spec = reader.quant_spec(weight_name);
-    const size_t words = w->shape.back(), groups = s->shape.back();
-    const size_t scalar_bytes = spec.scale_type == ScaleType::F32 ? 4 : 2;
-    for (size_t r = 0; r < nout; ++r) {
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(w->data) + r * words;
-        const uint8_t* sp = reinterpret_cast<const uint8_t*>(s->data) + r * groups * scalar_bytes;
-        const uint8_t* bp = reinterpret_cast<const uint8_t*>(b->data) + r * groups * scalar_bytes;
-        const auto row = affine::dequant(wp, sp, bp, spec.scale_type, spec.bits, spec.group, nin);
-        float sum = 0.0f;
-        for (size_t i = 0; i < nin; ++i) sum = std::fma(row[i], x[i], sum);
-        y[r] = sum;
-    }
-}
-void stacked_gemv_cpu(Reader& reader, const std::string& name, size_t expert,
-                      const float* x, size_t nin, size_t nout, float* y) {
-    std::string weight_name = name;
-    const Tensor* w = reader.find(weight_name);
-    if (!w) {
-        weight_name = name + ".weight";
-        w = reader.find(weight_name);
-    }
-    if (!w) throw std::runtime_error("missing stacked tensor: " + name);
-    std::string base = weight_name;
-    if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base.erase(base.size() - 7);
-    const Tensor* s = reader.find(base + ".scales");
-    const Tensor* b = reader.find(base + ".biases");
-    if (!s || !b) throw std::runtime_error("missing stacked scales/biases: " + name);
-    QuantSpec spec = reader.quant_spec(weight_name);
-    const size_t words = w->shape.back(), groups = s->shape.back();
-    const size_t scalar_bytes = spec.scale_type == ScaleType::F32 ? 4 : 2;
-    for (size_t r = 0; r < nout; ++r) {
-        const size_t flat = expert * nout + r;
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(w->data) + flat * words;
-        const uint8_t* sp = reinterpret_cast<const uint8_t*>(s->data) + flat * groups * scalar_bytes;
-        const uint8_t* bp = reinterpret_cast<const uint8_t*>(b->data) + flat * groups * scalar_bytes;
-        const auto row = affine::dequant(wp, sp, bp, spec.scale_type, spec.bits, spec.group, nin);
-        float sum = 0.0f;
-        for (size_t i = 0; i < nin; ++i) sum = std::fma(row[i], x[i], sum);
-        y[r] = sum;
-    }
-}
 void embedding_row_cpu(Reader& reader, int32_t token, float* y) {
     const Tensor* w = reader.find("model.embed_tokens.weight");
     if (!w) throw std::runtime_error("missing embedding weight");
@@ -204,19 +200,19 @@ void embedding_row_cpu(Reader& reader, int32_t token, float* y) {
     const auto row = affine::dequant(wp, sp, bp, spec.scale_type, spec.bits, spec.group, 2048);
     std::copy(row.begin(), row.end(), y);
 }
-void hyper_cpu(Reader& reader, const std::string& prefix, std::vector<float>& h, bool combine) {
+void hyper_cpu(Qwen4MlxMetalEngine::Impl& impl, const std::string& prefix, std::vector<float>& h, bool combine) {
     std::vector<float> normed(8192);
-    const Tensor* weight = reader.find(prefix + ".hc_norm.weight");
+    const Tensor* weight = impl.reader->find(prefix + ".hc_norm.weight");
     rms_group_cpu(h.data(), weight, normed.data(), 4, 2048, 1e-6f);
     std::vector<float> down(combine ? 260 : 256);
-    gemv_cpu(reader, prefix + ".input_mix_weight_down", normed.data(), 8192, down.size(), down.data());
+    impl.gemv(prefix + ".input_mix_weight_down", normed.data(), 8192, down.size(), down.data());
     std::vector<float> low_silu(256);
     for (size_t i = 0; i < 256; ++i) {
         const float v = down[i] / 4.0f;
         low_silu[i] = v / (1.0f + std::exp(-v));
     }
     std::vector<float> up(8192);
-    gemv_cpu(reader, prefix + ".input_mix_weight_up", low_silu.data(), 256, 8192, up.data());
+    impl.gemv(prefix + ".input_mix_weight_up", low_silu.data(), 256, 8192, up.data());
     std::vector<float> mixed(2048, 0.0f);
     for (size_t s = 0; s < 4; ++s) {
         for (size_t d = 0; d < 2048; ++d) {
@@ -230,15 +226,15 @@ void hyper_cpu(Reader& reader, const std::string& prefix, std::vector<float>& h,
         for (size_t d = 0; d < 2048; ++d) h[s * 2048 + d] += mixed[d] * inject;
     }
 }
-void gdn_cpu(Reader& reader, size_t layer, const float* x, float* y,
+void gdn_cpu(Qwen4MlxMetalEngine::Impl& impl, size_t layer, const float* x, float* y,
              std::vector<float>& state, std::vector<float>& conv_state) {
     const std::string p = "model.layers." + std::to_string(layer) + ".linear_attn.";
     std::vector<float> qkv(8192), z(4096), a(32), b(32);
-    gemv_cpu(reader, p + "in_proj_qkv", x, 2048, 8192, qkv.data());
-    gemv_cpu(reader, p + "in_proj_z", x, 2048, 4096, z.data());
-    gemv_cpu(reader, p + "in_proj_a", x, 2048, 32, a.data());
-    gemv_cpu(reader, p + "in_proj_b", x, 2048, 32, b.data());
-    const Tensor* conv_w = reader.find(p + "conv1d.weight");
+    impl.gemv(p + "in_proj_qkv", x, 2048, 8192, qkv.data());
+    impl.gemv(p + "in_proj_z", x, 2048, 4096, z.data());
+    impl.gemv(p + "in_proj_a", x, 2048, 32, a.data());
+    impl.gemv(p + "in_proj_b", x, 2048, 32, b.data());
+    const Tensor* conv_w = impl.reader->find(p + "conv1d.weight");
     if (!conv_w) throw std::runtime_error("missing GDN conv weight");
     std::vector<float> conv(8192);
     for (size_t c = 0; c < 8192; ++c) {
@@ -267,8 +263,8 @@ void gdn_cpu(Reader& reader, size_t layer, const float* x, float* y,
         const float rk = (1.0f / std::sqrt(sk / 128.0f + 7.8125e-9f)) / std::sqrt(128.0f);
         for (size_t i = 0; i < 128; ++i) { q[h * 128 + i] *= rq; k[h * 128 + i] *= rk; }
     }
-    const Tensor* alog = reader.find(p + "A_log");
-    const Tensor* dtb = reader.find(p + "dt_bias");
+    const Tensor* alog = impl.reader->find(p + "A_log");
+    const Tensor* dtb = impl.reader->find(p + "dt_bias");
     std::vector<float> decay(32), beta(32);
     for (size_t h = 0; h < 32; ++h) {
         const float al = tensor_float(alog, h), db = tensor_float(dtb, h);
@@ -292,7 +288,7 @@ void gdn_cpu(Reader& reader, size_t layer, const float* x, float* y,
             recurrent[h * 128 + j] = out;
         }
     }
-    const Tensor* norm_weight = reader.find(p + "norm.weight");
+    const Tensor* norm_weight = impl.reader->find(p + "norm.weight");
     std::vector<float> normalized(4096);
     for (size_t h = 0; h < 32; ++h) {
         float ss = 0.0f;
@@ -303,13 +299,13 @@ void gdn_cpu(Reader& reader, size_t layer, const float* x, float* y,
             normalized[h * 128 + i] = recurrent[h * 128 + i] * r * tensor_float(norm_weight, i) * gate;
         }
     }
-    gemv_cpu(reader, p + "out_proj", normalized.data(), 4096, 2048, y);
+    impl.gemv(p + "out_proj", normalized.data(), 4096, 2048, y);
 }
 
-void moe_cpu(Reader& reader, size_t layer, const float* x, float* y) {
+void moe_cpu(Qwen4MlxMetalEngine::Impl& impl, size_t layer, const float* x, float* y) {
     const std::string p = "model.layers." + std::to_string(layer) + ".mlp.";
     std::array<float, 256> logits{};
-    gemv_cpu(reader, p + "gate", x, 2048, 256, logits.data());
+    impl.gemv(p + "gate", x, 2048, 256, logits.data());
     std::array<int, 8> top{};
     std::array<float, 8> weights{};
     std::vector<int> order(256);
@@ -321,34 +317,34 @@ void moe_cpu(Reader& reader, size_t layer, const float* x, float* y) {
     std::fill(y, y + 2048, 0.0f);
     for (size_t k = 0; k < 8; ++k) {
         std::vector<float> gate(512), up(512), hidden(512), down(2048);
-        stacked_gemv_cpu(reader, p + "switch_mlp.gate_proj", top[k], x, 2048, 512, gate.data());
-        stacked_gemv_cpu(reader, p + "switch_mlp.up_proj", top[k], x, 2048, 512, up.data());
+        impl.stacked_gemv(p + "switch_mlp.gate_proj", top[k], x, 2048, 512, gate.data());
+        impl.stacked_gemv(p + "switch_mlp.up_proj", top[k], x, 2048, 512, up.data());
         for (size_t i = 0; i < 512; ++i) hidden[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
-        stacked_gemv_cpu(reader, p + "switch_mlp.down_proj", top[k], hidden.data(), 512, 2048, down.data());
+        impl.stacked_gemv(p + "switch_mlp.down_proj", top[k], hidden.data(), 512, 2048, down.data());
         for (size_t d = 0; d < 2048; ++d) y[d] += weights[k] * down[d];
     }
     std::vector<float> sg(512), su(512), sh(512), shared(2048);
-    gemv_cpu(reader, p + "shared_expert.gate_proj", x, 2048, 512, sg.data());
-    gemv_cpu(reader, p + "shared_expert.up_proj", x, 2048, 512, su.data());
+    impl.gemv(p + "shared_expert.gate_proj", x, 2048, 512, sg.data());
+    impl.gemv(p + "shared_expert.up_proj", x, 2048, 512, su.data());
     for (size_t i = 0; i < 512; ++i) sh[i] = (sg[i] / (1.0f + std::exp(-sg[i]))) * su[i];
-    gemv_cpu(reader, p + "shared_expert.down_proj", sh.data(), 512, 2048, shared.data());
+    impl.gemv(p + "shared_expert.down_proj", sh.data(), 512, 2048, shared.data());
     std::vector<float> scalar(1);
-    gemv_cpu(reader, p + "shared_expert_gate", x, 2048, 1, scalar.data());
+    impl.gemv(p + "shared_expert_gate", x, 2048, 1, scalar.data());
     const float gate = 1.0f / (1.0f + std::exp(-scalar[0]));
     for (size_t d = 0; d < 2048; ++d) y[d] += gate * shared[d];
 }
 
-void attention_cpu(Reader& reader, size_t layer, const float* x, size_t position,
+void attention_cpu(Qwen4MlxMetalEngine::Impl& impl, size_t layer, const float* x, size_t position,
                    std::vector<float>& k_cache, std::vector<float>& v_cache,
                    std::vector<float>& raw_k_cache, float* y) {
     const std::string p = "model.layers." + std::to_string(layer) + ".self_attn.";
     std::vector<float> qproj(8192), kproj(512), vproj(512);
-    gemv_cpu(reader, p + "q_proj", x, 2048, 8192, qproj.data());
-    gemv_cpu(reader, p + "k_proj", x, 2048, 512, kproj.data());
-    gemv_cpu(reader, p + "v_proj", x, 2048, 512, vproj.data());
+    impl.gemv(p + "q_proj", x, 2048, 8192, qproj.data());
+    impl.gemv(p + "k_proj", x, 2048, 512, kproj.data());
+    impl.gemv(p + "v_proj", x, 2048, 512, vproj.data());
     std::vector<float> q(4096), gate(4096), k(512), v(512);
-    const Tensor* qnorm = reader.find(p + "q_norm.weight");
-    const Tensor* knorm = reader.find(p + "k_norm.weight");
+    const Tensor* qnorm = impl.reader->find(p + "q_norm.weight");
+    const Tensor* knorm = impl.reader->find(p + "k_norm.weight");
     for (size_t h = 0; h < 16; ++h) {
         rms_cpu(qproj.data() + h * 512, qnorm, q.data() + h * 256, 256, 1e-6f);
         std::copy(qproj.begin() + h * 512 + 256, qproj.begin() + (h + 1) * 512, gate.begin() + h * 256);
@@ -367,12 +363,12 @@ void attention_cpu(Reader& reader, size_t layer, const float* x, size_t position
     }
 
     std::vector<float> indexer(640);
-    gemv_cpu(reader, p + "indexer.index_qk_proj", x, 2048, 640, indexer.data());
+    impl.gemv(p + "indexer.index_qk_proj", x, 2048, 640, indexer.data());
     std::vector<float> iq(512), ik(128);
     std::copy(indexer.begin(), indexer.begin() + 512, iq.begin());
     std::copy(indexer.begin() + 512, indexer.end(), ik.begin());
-    const Tensor* iqnorm = reader.find(p + "indexer.q_layernorm.weight");
-    const Tensor* iknorm = reader.find(p + "indexer.k_layernorm.weight");
+    const Tensor* iqnorm = impl.reader->find(p + "indexer.q_layernorm.weight");
+    const Tensor* iknorm = impl.reader->find(p + "indexer.k_layernorm.weight");
     rms_group_cpu(iq.data(), iqnorm, iq.data(), 4, 128, 1e-6f);
     rms_cpu(ik.data(), iknorm, ik.data(), 128, 1e-6f);
     rope_cpu(iq.data(), 4, 128, 64, position, 1.0f);
@@ -434,20 +430,20 @@ void attention_cpu(Reader& reader, size_t layer, const float* x, size_t position
         }
     }
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/attn_out.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
-    gemv_cpu(reader, p + "o_proj", out.data(), 4096, 2048, y);
+    impl.gemv(p + "o_proj", out.data(), 4096, 2048, y);
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/attn_o.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(y), 2048 * sizeof(float));
 }
 
-void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
+void ple_cpu(Qwen4MlxMetalEngine::Impl& impl, size_t layer, std::vector<float>& h,
              const int32_t* history, size_t history_count, std::vector<float>& ple_state) {
     const std::string p = "model.layers." + std::to_string(layer) + ".ple.";
     const auto rows = ple_ngram_rows(history, history_count, 248044);
     std::vector<float> emb(2048);
     for (size_t head = 0; head < 16; ++head) {
         const std::string t = p + "ple_embedding.ngram_embedding." + std::to_string(head);
-        const Tensor* w = reader.find(t + ".weight");
-        const Tensor* s = reader.find(t + ".scales");
-        const Tensor* b = reader.find(t + ".biases");
+        const Tensor* w = impl.reader->find(t + ".weight");
+        const Tensor* s = impl.reader->find(t + ".scales");
+        const Tensor* b = impl.reader->find(t + ".biases");
         if (!w || !s || !b) throw std::runtime_error("missing PLE per-head tensor for head " + std::to_string(head));
         const uint64_t row = rows[(history_count - 1) * 16 + head];
         const uint32_t* wp = reinterpret_cast<const uint32_t*>(w->data) + row * 16;
@@ -459,10 +455,10 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
     const char* stage_dir = std::getenv("QWEN4MLX_DUMP_STAGES_DIR");
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/ple_emb.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(emb.data()), emb.size() * sizeof(float));
     std::vector<float> key(8192), value(2048), query(8192);
-    gemv_cpu(reader, p + "key_proj", emb.data(), 2048, 8192, key.data());
-    gemv_cpu(reader, p + "value_proj", emb.data(), 2048, 2048, value.data());
-    const Tensor* nk = reader.find(p + "norm_key.weight");
-    const Tensor* nq = reader.find(p + "norm_query.weight");
+    impl.gemv(p + "key_proj", emb.data(), 2048, 8192, key.data());
+    impl.gemv(p + "value_proj", emb.data(), 2048, 2048, value.data());
+    const Tensor* nk = impl.reader->find(p + "norm_key.weight");
+    const Tensor* nq = impl.reader->find(p + "norm_query.weight");
     rms_group_cpu(key.data(), nk, key.data(), 4, 2048, 1e-6f);
     rms_group_cpu(h.data(), nq, query.data(), 4, 2048, 1e-6f);
     if (stage_dir) {
@@ -480,11 +476,11 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
         for (size_t d = 0; d < 2048; ++d) gated[stream * 2048 + d] = sigmoid * value[d];
     }
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/ple_gated.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(gated.data()), gated.size() * sizeof(float));
-    const Tensor* nconv = reader.find(p + "norm_conv.weight");
+    const Tensor* nconv = impl.reader->find(p + "norm_conv.weight");
     std::vector<float> normed(8192);
     rms_group_cpu(gated.data(), nconv, normed.data(), 4, 2048, 1e-6f);
     if (stage_dir) std::ofstream(std::string(stage_dir) + "/ple_normed.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(normed.data()), normed.size() * sizeof(float));
-    const Tensor* conv_w = reader.find(p + "conv1d.weight");
+    const Tensor* conv_w = impl.reader->find(p + "conv1d.weight");
     std::vector<float> conv(8192);
     for (size_t d = 0; d < 8192; ++d) {
         const float w4[4] = {tensor_float(conv_w, d * 4), tensor_float(conv_w, d * 4 + 1),
@@ -499,20 +495,20 @@ void ple_cpu(Reader& reader, size_t layer, std::vector<float>& h,
     }
     for (size_t i = 0; i < 8192; ++i) h[i] += gated[i] + conv[i];
 }
-void hyper_branch_cpu(Reader& reader, const std::string& prefix, const std::vector<float>& h,
+void hyper_branch_cpu(Qwen4MlxMetalEngine::Impl& impl, const std::string& prefix, const std::vector<float>& h,
                       std::vector<float>& mixed, std::vector<float>& inject) {
     std::vector<float> normed(8192);
-    const Tensor* weight = reader.find(prefix + ".hc_norm.weight");
+    const Tensor* weight = impl.reader->find(prefix + ".hc_norm.weight");
     rms_group_cpu(h.data(), weight, normed.data(), 4, 2048, 1e-6f);
     std::vector<float> down(260);
-    gemv_cpu(reader, prefix + ".input_mix_weight_down", normed.data(), 8192, 260, down.data());
+    impl.gemv(prefix + ".input_mix_weight_down", normed.data(), 8192, 260, down.data());
     std::vector<float> low_silu(256);
     for (size_t i = 0; i < 256; ++i) {
         const float v = down[i] / 4.0f;
         low_silu[i] = v / (1.0f + std::exp(-v));
     }
     std::vector<float> up(8192);
-    gemv_cpu(reader, prefix + ".input_mix_weight_up", low_silu.data(), 256, 8192, up.data());
+    impl.gemv(prefix + ".input_mix_weight_up", low_silu.data(), 256, 8192, up.data());
     mixed.assign(2048, 0.0f);
     for (size_t s = 0; s < 4; ++s) {
         for (size_t d = 0; d < 2048; ++d) {
@@ -529,48 +525,128 @@ float ple_short_conv_tap(const float* state9, float x, const float* w4) {
     return w4[0] * state9[0] + w4[1] * state9[3] + w4[2] * state9[6] + w4[3] * x;
 }
 
-struct Qwen4MlxMetalEngine::Impl {
-    std::unique_ptr<Reader> reader;
-    mtl::Context ctx;
-    int gemv_lib = -1;
-    mtl::Pipeline gemv;
-    mtl::Pipeline gemv_bf16;
-    std::unordered_map<std::string, mtl::Buffer> tensors;
-    mtl::Buffer hidden, logits;
-    size_t position = 0;
-    int max_context = 0;
-    std::array<std::vector<float>, 40> gdn_state;
-    std::array<std::vector<float>, 40> gdn_conv;
-    std::array<std::vector<float>, 40> attn_k;
-    std::array<std::vector<float>, 40> attn_v;
-    std::array<std::vector<float>, 40> index_k;
-    std::array<std::vector<float>, 40> ple_conv;
-    std::vector<int32_t> ple_history;
 
-    Impl() {
-        for (size_t l = 0; l < 40; ++l) {
-            gdn_state[l].assign(32 * 128 * 128, 0.0f);
-            gdn_conv[l].assign(8192 * 3, 0.0f);
-            ple_conv[l].assign(8192 * 9, 0.0f);
+
+void Qwen4MlxMetalEngine::Impl::direct_dot(const Tensor* w, const float* x,
+                                           size_t nin, size_t nout, float* y) {
+    const uint8_t* d = w->data;
+    for (size_t r = 0; r < nout; ++r) {
+        float sum = 0.0f;
+        for (size_t i = 0; i < nin; ++i) {
+            const size_t idx = r * nin + i;
+            float wi = 0.0f;
+            if (w->dtype == "BF16") {
+                uint16_t h = 0;
+                std::memcpy(&h, d + idx * 2, 2);
+                uint32_t u = static_cast<uint32_t>(h) << 16;
+                std::memcpy(&wi, &u, 4);
+            } else if (w->dtype == "F16") {
+                _Float16 h = 0;
+                std::memcpy(&h, d + idx * 2, 2);
+                wi = float(h);
+            } else if (w->dtype == "F32") {
+                std::memcpy(&wi, d + idx * 4, 4);
+            } else {
+                throw std::runtime_error("unsupported direct tensor dtype: " + w->dtype);
+            }
+            sum = std::fma(wi, x[i], sum);
         }
+        y[r] = sum;
     }
-    mtl::Buffer wrap_tensor(const Tensor& tensor) {
-        const std::string key = tensor.shard + "@" + std::to_string(tensor.file_offset);
-        auto it = tensors.find(key);
-        if (it != tensors.end()) return it->second;
-        const void* base = reader->shard_mapping_base(tensor.shard);
-        if (!base) throw std::runtime_error("missing shard mapping for " + tensor.shard);
-        mtl::Buffer buffer = ctx.wrap_ranges(const_cast<void*>(base),
-                                             {{tensor.file_offset, tensor.file_offset + tensor.bytes}});
-        tensors[key] = buffer;
-        return buffer;
+}
+
+void Qwen4MlxMetalEngine::Impl::gemv(const std::string& name, const float* x,
+                                     size_t nin, size_t nout, float* y) {
+    std::string weight_name = name;
+    const Tensor* w = reader->find(weight_name);
+    if (!w) {
+        weight_name = name + ".weight";
+        w = reader->find(weight_name);
     }
-    ~Impl() {
-        for (auto& entry : tensors) ctx.free(entry.second);
-        ctx.free(hidden);
-        ctx.free(logits);
+    if (!w) throw std::runtime_error("missing tensor: " + name);
+    if (w->dtype != "U32") { direct_dot(w, x, nin, nout, y); return; }
+    std::string base = weight_name;
+    base.erase(base.size() - 7);  // strip ".weight"
+    const Tensor* s = reader->find(base + ".scales");
+    const Tensor* b = reader->find(base + ".biases");
+    if (!s || !b) throw std::runtime_error("missing quant scale/bias: " + name);
+    const QuantSpec& spec = spec_for(weight_name);
+    // Diagnostic switch: QWEN4MLX_CPU_GEMV=1 forces the reference CPU dequant
+    // loop (identical math to the pre-GPU forward) for GPU/CPU A-B isolation.
+    if (std::getenv("QWEN4MLX_CPU_GEMV")) {
+        const size_t words = w->shape.back(), groups = s->shape.back();
+        const size_t scalar_bytes = spec.scale_type == ScaleType::F32 ? 4 : 2;
+        const uint32_t* wp0 = reinterpret_cast<const uint32_t*>(w->data);
+        const uint8_t* sp0 = reinterpret_cast<const uint8_t*>(s->data);
+        const uint8_t* bp0 = reinterpret_cast<const uint8_t*>(b->data);
+        for (size_t r = 0; r < nout; ++r) {
+            const auto row = affine::dequant(wp0 + r * words, sp0 + r * groups * scalar_bytes,
+                                             bp0 + r * groups * scalar_bytes,
+                                             spec.scale_type, spec.bits, spec.group, nin);
+            float sum = 0.0f;
+            for (size_t i = 0; i < nin; ++i) sum = std::fma(row[i], x[i], sum);
+            y[r] = sum;
+        }
+        return;
     }
-};
+    mtl::Buffer wb = wrap_tensor(*w), sb = wrap_tensor(*s), bb = wrap_tensor(*b);
+    std::memcpy(x_scratch.as<float>(), x, nin * sizeof(float));
+    ctx.run({dispatch_gemv(gemv_pipe, wb, sb, bb, x_scratch, y_scratch,
+                           spec.bits, spec.group, nin, nout, spec.scale_type,
+                           false, w->file_offset, s->file_offset, b->file_offset)});
+    std::memcpy(y, y_scratch.as<float>(), nout * sizeof(float));
+}
+
+void Qwen4MlxMetalEngine::Impl::stacked_gemv(const std::string& name, size_t expert,
+                                             const float* x, size_t nin, size_t nout, float* y) {
+    std::string weight_name = name;
+    const Tensor* w = reader->find(weight_name);
+    if (!w) {
+        weight_name = name + ".weight";
+        w = reader->find(weight_name);
+    }
+    if (!w) throw std::runtime_error("missing stacked tensor: " + name);
+    if (w->dtype != "U32") {
+        // Direct-dtype stacked tensors are not expected; keep the CPU slice loop.
+        throw std::runtime_error("stacked direct-dtype tensor unsupported on GPU path: " + name);
+    }
+    std::string base = weight_name;
+    base.erase(base.size() - 7);
+    const Tensor* s = reader->find(base + ".scales");
+    const Tensor* b = reader->find(base + ".biases");
+    if (!s || !b) throw std::runtime_error("missing stacked scales/biases: " + name);
+    const QuantSpec& spec = spec_for(weight_name);
+    const size_t words = w->shape.back(), groups = s->shape.back();
+    const size_t scalar_bytes = spec.scale_type == ScaleType::F32 ? 4 : 2;
+    const size_t packed_off = w->file_offset + expert * nout * words * sizeof(uint32_t);
+    const size_t scales_off = s->file_offset + expert * nout * groups * scalar_bytes;
+    const size_t biases_off = b->file_offset + expert * nout * groups * scalar_bytes;
+    if (packed_off + nout * words * sizeof(uint32_t) > w->file_offset + w->bytes ||
+        scales_off + nout * groups * scalar_bytes > s->file_offset + s->bytes ||
+        biases_off + nout * groups * scalar_bytes > b->file_offset + b->bytes)
+        throw std::runtime_error("stacked expert slice out of range: " + name);
+    if (std::getenv("QWEN4MLX_CPU_GEMV")) {
+        const uint32_t* wp0 = reinterpret_cast<const uint32_t*>(w->data);
+        const uint8_t* sp0 = reinterpret_cast<const uint8_t*>(s->data);
+        const uint8_t* bp0 = reinterpret_cast<const uint8_t*>(b->data);
+        for (size_t r = 0; r < nout; ++r) {
+            const size_t flat = expert * nout + r;
+            const auto row = affine::dequant(wp0 + flat * words, sp0 + flat * groups * scalar_bytes,
+                                             bp0 + flat * groups * scalar_bytes,
+                                             spec.scale_type, spec.bits, spec.group, nin);
+            float sum = 0.0f;
+            for (size_t i = 0; i < nin; ++i) sum = std::fma(row[i], x[i], sum);
+            y[r] = sum;
+        }
+        return;
+    }
+    mtl::Buffer wb = wrap_tensor(*w), sb = wrap_tensor(*s), bb = wrap_tensor(*b);
+    std::memcpy(x_scratch.as<float>(), x, nin * sizeof(float));
+    ctx.run({dispatch_gemv(gemv_pipe, wb, sb, bb, x_scratch, y_scratch,
+                           spec.bits, spec.group, nin, nout, spec.scale_type,
+                           false, packed_off, scales_off, biases_off)});
+    std::memcpy(y, y_scratch.as<float>(), nout * sizeof(float));
+}
 
 Qwen4MlxMetalEngine::Qwen4MlxMetalEngine() = default;
 Qwen4MlxMetalEngine::~Qwen4MlxMetalEngine() = default;
@@ -591,10 +667,12 @@ bool Qwen4MlxMetalEngine::open(const std::string& model_dir, int max_context, st
         std::string(STRATA_METAL_ROOT_DIR) + "/kernels/qwen4mlx_quant.metal",
         std::string(STRATA_METAL_ROOT_DIR) + "/kernels/qwen4mlx_gemv.metal"}, "", false, &why);
     if (impl_->gemv_lib < 0) { error = "Metal compile failed: " + why; return false; }
-    impl_->gemv = impl_->ctx.pipeline(impl_->gemv_lib, "q4mlx_gemv");
-    impl_->gemv_bf16 = impl_->ctx.pipeline(impl_->gemv_lib, "q4mlx_gemv_bf16");
+    impl_->gemv_pipe = impl_->ctx.pipeline(impl_->gemv_lib, "q4mlx_gemv");
+    impl_->gemv_bf16_pipe = impl_->ctx.pipeline(impl_->gemv_lib, "q4mlx_gemv_bf16");
     impl_->hidden = impl_->ctx.alloc(2048 * sizeof(float));
     impl_->logits = impl_->ctx.alloc(248320 * sizeof(float));
+    impl_->x_scratch = impl_->ctx.alloc(8192 * sizeof(float));
+    impl_->y_scratch = impl_->ctx.alloc(248320 * sizeof(float));
     impl_->max_context = max_context;
     return true;
 }
@@ -637,27 +715,27 @@ bool Qwen4MlxMetalEngine::forward_chunk(const int32_t* tokens, size_t count,
                 int32_t previous = impl_->ple_history.empty() ? 248044 : impl_->ple_history.back();
                 if (previous == 248044) older = 248044;
                 int32_t history3[3] = {older, previous, tokens[t]};
-                ple_cpu(*impl_->reader, layer, h, history3, 3, impl_->ple_conv[layer]);
+                ple_cpu(*impl_, layer, h, history3, 3, impl_->ple_conv[layer]);
             }
             const std::string attn_prefix = "model.layers." + std::to_string(layer) + ".attn_hyper_connection";
             std::vector<float> mixed(2048), inject(4);
-            hyper_branch_cpu(*impl_->reader, attn_prefix, h, mixed, inject);
+            hyper_branch_cpu(*impl_, attn_prefix, h, mixed, inject);
             std::vector<float> branch(2048);
             if (layer == 3 || layer == 7 || layer == 11 || layer == 15 || layer == 19 ||
                 layer == 23 || layer == 27 || layer == 31 || layer == 35 || layer == 39) {
-                attention_cpu(*impl_->reader, layer, mixed.data(), impl_->position + t,
+                attention_cpu(*impl_, layer, mixed.data(), impl_->position + t,
                               impl_->attn_k[layer], impl_->attn_v[layer], impl_->index_k[layer], branch.data());
             } else {
-                gdn_cpu(*impl_->reader, layer, mixed.data(), branch.data(), impl_->gdn_state[layer], impl_->gdn_conv[layer]);
+                gdn_cpu(*impl_, layer, mixed.data(), branch.data(), impl_->gdn_state[layer], impl_->gdn_conv[layer]);
             }
             for (size_t s = 0; s < 4; ++s)
                 for (size_t d = 0; d < 2048; ++d) h[s * 2048 + d] += branch[d] * inject[s];
             if (stage_dir && layer == 2) std::ofstream(std::string(stage_dir) + "/gdn_branch.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
             if (stage_dir && layer == 3) std::ofstream(std::string(stage_dir) + "/attention_branch.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
             const std::string mlp_prefix = "model.layers." + std::to_string(layer) + ".mlp_hyper_connection";
-            hyper_branch_cpu(*impl_->reader, mlp_prefix, h, mixed, inject);
+            hyper_branch_cpu(*impl_, mlp_prefix, h, mixed, inject);
             std::vector<float> moe_out(2048);
-            moe_cpu(*impl_->reader, layer, mixed.data(), moe_out.data());
+            moe_cpu(*impl_, layer, mixed.data(), moe_out.data());
             for (size_t s = 0; s < 4; ++s)
                 for (size_t d = 0; d < 2048; ++d) h[s * 2048 + d] += moe_out[d] * inject[s];
             if (stage_dir && layer == 1) std::ofstream(std::string(stage_dir) + "/ple.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
@@ -667,12 +745,12 @@ bool Qwen4MlxMetalEngine::forward_chunk(const int32_t* tokens, size_t count,
         }
         impl_->ple_history.push_back(tokens[t]);
         if (impl_->ple_history.size() > 2) impl_->ple_history.erase(impl_->ple_history.begin());
-        hyper_cpu(*impl_->reader, "model.hyper_connection_mixer", h, false);
+        hyper_cpu(*impl_, "model.hyper_connection_mixer", h, false);
         if (stage_dir) std::ofstream(std::string(stage_dir) + "/final_mixer.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(h.data()), h.size() * sizeof(float));
         // Only the final position's logits are observable (forward_chunk returns
         // the last token's logits); skip the 248320-wide head on prefill tokens.
         if (t + 1 == count) {
-            gemv_cpu(*impl_->reader, "lm_head", h.data(), 2048, 248320, impl_->logits.as<float>());
+            impl_->gemv("lm_head", h.data(), 2048, 248320, impl_->logits.as<float>());
             if (stage_dir) std::ofstream(std::string(stage_dir) + "/lm_head.native.f32", std::ios::binary).write(reinterpret_cast<const char*>(impl_->logits.as<float>()), 248320 * sizeof(float));
         }
     }

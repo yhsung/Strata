@@ -21,12 +21,16 @@ public:
     Qwen4MlxMetalEngine(const Qwen4MlxMetalEngine&) = delete;
     Qwen4MlxMetalEngine& operator=(const Qwen4MlxMetalEngine&) = delete;
 
+    // Forward-declared only; the definition lives in qwen4mlx_metal.cpp. Public
+    // so the file-static stage helpers can name it (they run the CPU-side
+    // elementwise math around the GPU-backed Impl::gemv projections).
+    struct Impl;
+
     bool open(const std::string& model_dir, int max_context, std::string& error);
     void reset();
     bool forward_chunk(const int32_t* tokens, size_t count, const float*& logits, std::string& error);
 
 private:
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
