@@ -72,7 +72,9 @@ kernel void q4mlx_indexer_select(device const float* scores [[buffer(0)]], devic
                                   uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     if (row >= a.batch * a.seq || lane != 0) return;
     const uint batch = row / a.seq, qpos = a.offset + row % a.seq;
-    const uint n_complete = min((qpos + 1) / 4, a.blocks);
+    const uint pad = left_pad[batch];
+    const uint content_len = qpos >= pad ? qpos - pad + 1 : 0;
+    const uint n_complete = min(content_len / 4, a.blocks);
     device uchar* keep = selected + row * (a.blocks + 1);
     for (uint b = 0; b <= a.blocks; ++b) keep[b] = 0;
     if (a.kv_len <= 2048) {
@@ -92,7 +94,7 @@ kernel void q4mlx_indexer_select(device const float* scores [[buffer(0)]], devic
             if (best_block < n_complete) keep[best_block] = 1;
         }
     }
-    if (left_pad[batch] + n_complete * 4 <= qpos) keep[n_complete] = 1;
+    if (qpos >= pad + n_complete * 4) keep[a.blocks] = 1;
 }
 
 kernel void q4mlx_indexer_expand(device const uchar* selected [[buffer(0)]], device uchar* keep [[buffer(1)]],
@@ -101,13 +103,16 @@ kernel void q4mlx_indexer_expand(device const uchar* selected [[buffer(0)]], dev
     const uint t = gid.x, row = gid.y;
     if (row >= a.batch * a.seq || t >= a.kv_len) return;
     const uint batch = row / a.seq, qpos = a.offset + row % a.seq;
-    const uint pad = left_pad[batch], n_complete = min((qpos + 1) / 4, a.blocks);
+    const uint pad = left_pad[batch];
+    const uint content_len = qpos >= pad ? qpos - pad + 1 : 0;
+    const uint n_complete = min(content_len / 4, a.blocks);
+    const uint tail_start = pad + n_complete * 4;
     bool visible = false;
     if (t >= pad && t <= qpos) {
-        if (t < pad + n_complete * 4) {
+        if (t < tail_start) {
             const uint block = (t - pad) / 4;
             visible = selected[row * (a.blocks + 1) + block] != 0;
-        } else if (t >= pad + n_complete * 4) visible = true;
+        } else visible = selected[row * (a.blocks + 1) + a.blocks] != 0;
     }
     keep[row * a.kv_len + t] = visible ? 1 : 0;
 }

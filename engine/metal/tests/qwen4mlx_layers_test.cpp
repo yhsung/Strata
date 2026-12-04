@@ -303,7 +303,8 @@ void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline
                         seq, 1, 1, 32)});
         std::vector<uint8_t> expected(selected.size());
         for (uint32_t s = 0; s < seq; ++s) {
-            const uint32_t qpos = offset + s, ncomplete = std::min((qpos + 1) / 4, blocks);
+            const uint32_t qpos = offset + s, content_len = qpos >= pad ? qpos - pad + 1 : 0;
+            const uint32_t ncomplete = std::min(content_len / 4, blocks);
             std::vector<uint32_t> order(ncomplete);
             for (uint32_t b = 0; b < ncomplete; ++b) order[b] = b;
             const size_t row = size_t(s) * (blocks + 1);
@@ -313,7 +314,7 @@ void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline
                 std::stable_sort(order.begin(), order.end(), [&](auto l, auto r) { return scores[s * blocks + l] > scores[s * blocks + r]; });
                 for (uint32_t i = 0; i < std::min(512u, ncomplete); ++i) expected[row + order[i]] = 1;
             }
-            if (pad + ncomplete * 4 <= qpos) expected[row + ncomplete] = 1;
+            if (qpos >= pad + ncomplete * 4) expected[row + blocks] = 1;
         }
         check(std::equal(expected.begin(), expected.end(), selb.as<uint8_t>()), "per-query visible top512 block selection");
         std::vector<uint8_t> keep(size_t(seq) * kv);
@@ -322,30 +323,36 @@ void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline
         c.run({dispatch(expand, {mtl::Arg::B(selb), mtl::Arg::B(keepb), mtl::Arg::B(pads), mtl::Arg::V(ea)},
                         (kv + 127) / 128, seq, 1, 128)});
         for (uint32_t s = 0; s < seq; ++s) {
-            const uint32_t qpos = offset + s, ncomplete = std::min((qpos + 1) / 4, blocks);
+            const uint32_t qpos = offset + s, content_len = qpos >= pad ? qpos - pad + 1 : 0;
+            const uint32_t ncomplete = std::min(content_len / 4, blocks);
             for (uint32_t t = 0; t < kv; ++t) {
                 bool visible = false;
                 if (t >= pad && t <= qpos) {
                     if (t < pad + ncomplete * 4)
                         visible = expected[size_t(s) * (blocks + 1) + (t - pad) / 4] != 0;
-                    else visible = true;
+                    else visible = expected[size_t(s) * (blocks + 1) + blocks] != 0;
                 }
                 check(keepb.as<uint8_t>()[size_t(s) * kv + t] == uint8_t(visible),
                       "per-query token mask includes complete blocks and own partial block");
             }
         }
     }
-    const uint32_t pad_case = 1, kv_case = 12, blocks_case = 3, offset_case = 6;
+    const uint32_t pad_case = 1, kv_case = 2052, blocks_case = kv_case / 4, offset_case = 7;
     auto pad_buffer = upload(c, std::vector<uint32_t>{pad_case});
-    auto score_buffer = upload(c, std::vector<float>(blocks_case, 0.0f));
+    std::vector<float> scores_case(blocks_case);
+    for (uint32_t b = 0; b < blocks_case; ++b) scores_case[b] = float(b);
+    scores_case[1] = 1000.0f;
+    auto score_buffer = upload(c, scores_case);
     std::vector<uint8_t> selected_case(blocks_case + 1), keep_case(kv_case);
     auto selected_buffer = upload(c, selected_case), keep_buffer = upload(c, keep_case);
     SelectArgs select_args{1, 1, blocks_case, kv_case, offset_case};
     ExpandArgs expand_args{1, 1, blocks_case, kv_case, offset_case};
     c.run({dispatch(select, {mtl::Arg::B(score_buffer), mtl::Arg::B(selected_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(select_args)}, 1, 1, 1, 32),
-           dispatch(expand, {mtl::Arg::B(selected_buffer), mtl::Arg::B(keep_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(expand_args)}, 1, 1, 1, 128)});
+           dispatch(expand, {mtl::Arg::B(selected_buffer), mtl::Arg::B(keep_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(expand_args)}, (kv_case + 127) / 128, 1, 1, 128)});
+    check(selected_buffer.as<uint8_t>()[0] == 1 && selected_buffer.as<uint8_t>()[1] == 0 &&
+          selected_buffer.as<uint8_t>()[blocks_case] == 1, "left-padded sparse selection has one full block and an own tail");
     for (uint32_t t = 0; t < kv_case; ++t)
-        check(keep_buffer.as<uint8_t>()[t] == uint8_t(t >= 1 && t <= 6), "left-padded partial block visibility");
+        check(keep_buffer.as<uint8_t>()[t] == uint8_t(t >= 1 && t <= 7), "left-padded sparse own partial block visibility");
 }
 
 void attention_gpu(mtl::Context& c, const mtl::Pipeline& attn) {
