@@ -188,16 +188,32 @@ def test_decode_never_crashes(hf, pack):
 
 
 def test_done_integer_fields_accept_integral_decimals():
-    """The cancel/DONE parser must never turn an integral decimal field into a ValueError/400."""
+    """DONE reuse field 8 is 0; field 14 is prompt-read/prompt-fresh count."""
     from serve.server import StrataEngine
     engine = StrataEngine.__new__(StrataEngine)
-    engine._parse_done("DONE 0.0 30.0 36.0 0.0 cancel 0.0 0.0 0.0 0 0 0 0 0.0 30 0")
+    engine._parse_done("DONE 0 30 36.0 0.0 cancel 0 0 0 0 0 0 0 0.0 30 0")
     assert engine.last["generated"] == 0
     assert engine.last["prompt_tokens"] == 30
     assert engine.last["finish"] == "cancel"
     assert engine.last["drafts_accepted"] == 0
     assert engine.last["drafts_offered"] == 0
     assert engine.last["reused"] == 0
+    assert engine.last["prompt_read"] == 30
+
+
+def test_live_qwen4_startup_routes_through_dialect():
+    """The live server startup, not only unit fixtures, uses load_pack_tokenizer for arch qwen4_moe."""
+    from serve.server import load_serve_tokenizer
+    tok = load_serve_tokenizer({"arch": "qwen4_moe"}, PACK_DIR)
+    for reserved in (248077, 248100, 248319):
+        assert tok.decode([reserved]) == ""
+
+def test_qwen4_cancel_done_reserve_field14_prompt_read():
+    source = (WORKTREE / "engine/metal/src/qwen4mlx/qwen4mlx_serve.cpp").read_text(encoding="utf-8")
+    cancel_block = source[source.index("if (cancelled)"):source.index("std::vector<int32_t> hist")]
+    assert "ids.size(), prompt_ms, done" in cancel_block
+    assert "ids.size(), prompt_ms, (size_t)0, fresh" not in cancel_block
+
 
 def test_bos_eos_constants():
     assert qd.BOS == 248044

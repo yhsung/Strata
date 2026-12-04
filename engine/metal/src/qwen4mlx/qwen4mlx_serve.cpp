@@ -330,8 +330,8 @@ int serve_main(const std::string& model_dir, int ctx) {
         if (cancelled) {
             // q36-shaped cancellation DONE: integer/count fields stay integral,
             // never a decimal token such as 0.0 in f[2]/f[6]/f[8].
-            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %zu 0\n",
-                        ids.size(), prompt_ms, (size_t)0, fresh);
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 0 0 0 0 0 0.0 %zu 0\n",
+                        ids.size(), prompt_ms, done);
             std::fflush(stdout);
             continue;
         }
