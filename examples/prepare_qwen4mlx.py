@@ -8,6 +8,7 @@ import math
 import os
 import tempfile
 from pathlib import Path
+import struct
 
 from safetensors import safe_open
 
@@ -38,6 +39,39 @@ def write_once(path, content):
                 raise FileExistsError(f"refusing to overwrite {path} with different content")
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def read_sample(path, name, shape, dtype, rows):
+    if dtype == "U32":
+        code = "I"
+        size = 4
+    elif dtype == "BF16":
+        code = "H"
+        size = 2
+    else:
+        raise ValueError(f"unsupported affine sample dtype {dtype} for {name}")
+    with Path(path).open("rb") as source:
+        header_size = struct.unpack("<Q", source.read(8))[0]
+        header = json.loads(source.read(header_size))
+        offset = 8 + header_size + header[name]["data_offsets"][0]
+        row_width = math.prod(shape[1:]) if len(shape) > 1 else 1
+        count = rows * row_width
+        source.seek(offset)
+        raw = source.read(count * size)
+    if len(raw) != count * size:
+        raise OSError(f"short read of affine sample tensor {name} in {path}")
+    values = []
+    for (value,) in struct.iter_unpack(f"<{code}", raw):
+        if dtype == "BF16":
+            value = struct.unpack("<f", struct.pack("<I", value << 16))[0]
+        values.append(value)
+    return [values[i:i + row_width] for i in range(0, count, row_width)]
+
+
+def get_device_info():
+    import mlx.core as mx
+
+    return mx.device_info()
 
 
 def validate_config(config):
@@ -112,22 +146,27 @@ def validate_snapshot(snapshot, revision=REVISION):
                     affine_sample[name.rsplit(".", 1)[1]] = {
                         "dtype": dtype,
                         "shape": shape,
-                        "values": tensor_slice[:rows].tolist(),
+                        "values": read_sample(shard_path, name, shape, dtype, rows),
                     }
                 manifest.append(f"{name}\t{dtype}\t{json.dumps(shape, separators=(',', ':'))}\t{shard_name}")
-        entries.append({"file": shard_name, "sha256": shard_hash.hexdigest()})
+        entries.append({
+            "name": shard_name,
+            "sha256": shard_hash.hexdigest(),
+            "bytes": shard_path.stat().st_size,
+        })
     if tensor_count != TEXT_TENSOR_COUNT:
         raise ValueError(f"expected {TEXT_TENSOR_COUNT} text tensors, got {tensor_count}")
     if tensor_count != len(text_map):
         raise ValueError(f"index lists {len(text_map)} text tensors, text shards contain {tensor_count}")
-    for name in ("tokenizer.json", "tokenizer_config.json"):
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         if not (snapshot / name).is_file():
             raise ValueError(f"missing tokenizer file: {name}")
     return config, entries, "\n".join(manifest) + "\n", largest, affine_sample
 
-def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=None, repo_root=None, max_buffer_length=None):
+
+def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=None, max_buffer_length=None):
     snapshot, assets = Path(snapshot).resolve(), Path(assets)
-    config, shard_hashes, manifest, largest, affine_sample = validate_snapshot(snapshot, revision)
+    _, shard_hashes, manifest, largest, affine_sample = validate_snapshot(snapshot, revision)
     model_link = assets / "model"
     assets.mkdir(parents=True, exist_ok=True)
     if model_link.is_symlink():
@@ -137,16 +176,17 @@ def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=Non
         raise FileExistsError(f"refusing to replace existing model path {model_link}")
     else:
         model_link.symlink_to(snapshot, target_is_directory=True)
+    if model_link.resolve() != snapshot:
+        raise ValueError(f"model symlink does not resolve to pinned snapshot: {model_link}")
     tokenizer = assets / "tokenizer"
     for name in ("tokenizer.json", "tokenizer_config.json"):
         write_once(tokenizer / name, (snapshot / name).read_bytes())
     if chat_template is None:
-        root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
-        chat_template = root / "terminal" / "serve" / "chat_template.jinja"
+        chat_template = snapshot / "chat_template.jinja"
     write_once(tokenizer / "chat_template.jinja", Path(chat_template).read_bytes())
     write_once(assets / "tensor_manifest.tsv", manifest.encode())
-    import mlx.core as mx
-    device = mx.device_info()
+    write_once(assets / "shard_hashes.json", (json.dumps(shard_hashes, indent=2) + "\n").encode())
+    device = get_device_info()
     if max_buffer_length is None:
         max_buffer_length = device["max_buffer_length"]
     limits = {

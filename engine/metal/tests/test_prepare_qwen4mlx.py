@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import struct
@@ -38,16 +39,25 @@ def make_snapshot(root, *, vocab=248320, tensors=2271, quant=True):
     counts = [tensors // 7 + (i < tensors % 7) for i in range(7)]
     for shard_name, count in zip(shard_names, counts):
         entries = {}
+        data = bytearray()
         for i in range(count):
             tensor_number = len(index["weight_map"])
             sample_names = ("model.embed_tokens.weight", "model.embed_tokens.scales", "model.embed_tokens.biases")
             key = sample_names[tensor_number] if tensor_number < len(sample_names) else f"tensor_{tensor_number:04}"
-            offset = i * 4
-            entries[key] = {"dtype": "F32", "shape": [1], "data_offsets": [offset, offset + 4]}
+            dtype = {"model.embed_tokens.weight": "U32", "model.embed_tokens.scales": "BF16", "model.embed_tokens.biases": "BF16"}.get(key, "F32")
+            if dtype == "U32":
+                raw = struct.pack("<I", tensor_number + 1)
+            elif dtype == "BF16":
+                raw = struct.pack("<H", 0x3F80 if key.endswith("scales") else 0xBF80)
+            else:
+                raw = struct.pack("<f", 0.0)
+            start = len(data)
+            data.extend(raw)
+            entries[key] = {"dtype": dtype, "shape": [1], "data_offsets": [start, len(data)]}
             index["weight_map"][key] = shard_name
         header = json.dumps(entries, separators=(",", ":")).encode()
         header += b" " * (-len(header) % 8)
-        (root / shard_name).write_bytes(struct.pack("<Q", len(header)) + header + b"\0" * count * 4)
+        (root / shard_name).write_bytes(struct.pack("<Q", len(header)) + header + data)
     index["weight_map"]["vision_tower.weight"] = "model-vision.safetensors"
     (root / "model.safetensors.index.json").write_text(json.dumps(index))
     return root
@@ -77,6 +87,13 @@ def test_rejects_missing_quantization_config(tmp_path):
         prepare.validate_snapshot(snapshot, REVISION)
 
 
+def test_rejects_missing_chat_template(tmp_path):
+    snapshot = make_snapshot(tmp_path / "snapshot")
+    (snapshot / "chat_template.jinja").unlink()
+    with pytest.raises(ValueError, match="chat_template.jinja"):
+        prepare.validate_snapshot(snapshot, REVISION)
+
+
 
 def test_validates_text_only_manifest_and_ignores_vision_shard(tmp_path):
     snapshot = make_snapshot(tmp_path / "snapshot")
@@ -93,3 +110,39 @@ def test_existing_asset_with_different_content_is_not_overwritten(tmp_path):
     with pytest.raises(FileExistsError, match="different content"):
         prepare.write_once(target, b"generated data")
     assert target.read_text() == "user data"
+
+
+def test_prepare_assets_is_idempotent_and_keeps_hf_template(tmp_path, monkeypatch):
+    snapshot = make_snapshot(tmp_path / "snapshot")
+    assets = tmp_path / "assets"
+    monkeypatch.setattr(
+        prepare,
+        "get_device_info",
+        lambda: {"device_name": "test", "max_buffer_length": 4096},
+        raising=False,
+    )
+
+    prepare.prepare_assets(snapshot, assets, chat_template=None, max_buffer_length=4096)
+    first_config = (assets / "config.json").read_bytes()
+    first_template = (assets / "tokenizer" / "chat_template.jinja").read_bytes()
+    prepare.prepare_assets(snapshot, assets, chat_template=None, max_buffer_length=4096)
+
+    assert (assets / "model").resolve() == snapshot.resolve()
+    assert first_template == (snapshot / "chat_template.jinja").read_bytes()
+    assert (assets / "config.json").read_bytes() == first_config
+    assert json.loads(first_config)["arch"] == "qwen4_moe"
+    assert (assets / "serve-resident.json").is_file()
+    assert (assets / "serve-stream.json").is_file()
+    hashes = json.loads((assets / "shard_hashes.json").read_text())
+    assert {"name", "sha256", "bytes"} == hashes[0].keys()
+    assert hashes[0]["sha256"] == hashlib.sha256((snapshot / hashes[0]["name"]).read_bytes()).hexdigest()
+    assert hashes[0]["bytes"] == (snapshot / hashes[0]["name"]).stat().st_size
+    sample = json.loads((assets / "affine_sample.json").read_text())
+    assert sample["weight"]["values"] == [[1]]
+    assert sample["scales"]["values"] == [[1.0]]
+    assert sample["biases"]["values"] == [[-1.0]]
+
+    (assets / "config.json").write_text("preserve me")
+    with pytest.raises(FileExistsError, match="different content"):
+        prepare.prepare_assets(snapshot, assets, chat_template=None, max_buffer_length=4096)
+    assert (assets / "config.json").read_text() == "preserve me"

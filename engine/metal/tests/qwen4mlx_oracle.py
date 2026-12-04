@@ -22,7 +22,7 @@ def dump_logits(model_dir, ids, out):
     if hasattr(logits, "logits"):
         logits = logits.logits
     mx.eval(logits)
-    final = np.asarray(logits[0, -1], dtype=np.dtype("<f4"))
+    final = np.asarray(logits[0, -1].astype(mx.float32), dtype=np.dtype("<f4"))
     if final.ndim != 1:
         raise ValueError(f"expected 1-D final-position logits, got {final.shape}")
     out = Path(out)
