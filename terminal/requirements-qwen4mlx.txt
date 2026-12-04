@@ -1,0 +1,4 @@
+mlx==0.32.5
+mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@8a36d1ece51b34a2e76d9f7064a7f090334f39c4
+tiktoken
+safetensors
