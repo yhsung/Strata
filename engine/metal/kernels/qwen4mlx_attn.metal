@@ -33,49 +33,83 @@ kernel void q4mlx_indexer_pool(device const float* raw [[buffer(0)]], device flo
     pooled[b * dim + d] = as_type<float>((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
 }
 
+struct Q4MLXIndexerNormArgs { uint dim, vectors; float eps; };
+kernel void q4mlx_indexer_norm(device const float* x [[buffer(0)]], device const float* weight [[buffer(1)]],
+                               device float* y [[buffer(2)]], constant Q4MLXIndexerNormArgs& a [[buffer(3)]],
+                               uint vector [[threadgroup_position_in_grid]], uint lane [[thread_position_in_threadgroup]]) {
+    if (vector >= a.vectors) return;
+    threadgroup float partial[32];
+    float ss = 0.0f;
+    for (uint i = lane; i < a.dim; i += 32) ss = fma(x[vector * a.dim + i], x[vector * a.dim + i], ss);
+    ss = simd_sum(ss);
+    if (lane == 0) partial[0] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rms = rsqrt(partial[0] / float(a.dim) + a.eps);
+    for (uint i = lane; i < a.dim; i += 32)
+        y[vector * a.dim + i] = x[vector * a.dim + i] * rms * weight[i];
+}
+
+struct Q4MLXIndexerScoreArgs { uint batch, seq, blocks, dim; };
 kernel void q4mlx_indexer_score(device const float* q [[buffer(0)]], device const float* pooled [[buffer(1)]],
-                                device float* scores [[buffer(2)]], constant uint& blocks [[buffer(3)]],
-                                constant uint& dim [[buffer(4)]], uint b [[thread_position_in_grid]]) {
-    if (b >= blocks) return;
+                                device float* scores [[buffer(2)]], constant Q4MLXIndexerScoreArgs& a [[buffer(3)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    const uint b = gid.x, row = gid.y;
+    if (b >= a.blocks || row >= a.batch * a.seq) return;
     float score = 0.0f;
     for (uint h = 0; h < 4; ++h) {
         float dot = 0.0f;
-        for (uint d = 0; d < dim; ++d) dot = fma(q[h * dim + d], pooled[b * 4 * dim + h * dim + d], dot);
+        for (uint d = 0; d < a.dim; ++d)
+            dot = fma(q[row * 4 * a.dim + h * a.dim + d],
+                      pooled[((row / a.seq) * a.blocks + b) * 4 * a.dim + h * a.dim + d], dot);
         score += max(dot, 0.0f);
     }
-    scores[b] = score / sqrt(float(dim));
+    scores[row * a.blocks + b] = score / sqrt(float(a.dim));
 }
 
-kernel void q4mlx_indexer_select(device const float* scores [[buffer(0)]], device uchar* keep [[buffer(1)]],
-                                  constant uint& blocks [[buffer(2)]], constant uint& kv_len [[buffer(3)]],
-                                  uint lane [[thread_position_in_threadgroup]]) {
-    if (lane != 0) return;
-    for (uint b = 0; b < blocks + 1; ++b) keep[b] = 0;
-    if (kv_len <= 2048) {
-        for (uint b = 0; b < blocks; ++b) keep[b] = 1;
+struct Q4MLXIndexerArgs { uint batch, seq, blocks, kv_len, offset; };
+kernel void q4mlx_indexer_select(device const float* scores [[buffer(0)]], device uchar* selected [[buffer(1)]],
+                                  device const uint* left_pad [[buffer(2)]], constant Q4MLXIndexerArgs& a [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    if (row >= a.batch * a.seq || lane != 0) return;
+    const uint batch = row / a.seq, qpos = a.offset + row % a.seq;
+    const uint n_complete = min((qpos + 1) / 4, a.blocks);
+    device uchar* keep = selected + row * (a.blocks + 1);
+    for (uint b = 0; b <= a.blocks; ++b) keep[b] = 0;
+    if (a.kv_len <= 2048) {
+        for (uint b = 0; b < n_complete; ++b) keep[b] = 1;
     } else {
-        for (uint rank = 0; rank < min(512u, blocks); ++rank) {
+        for (uint rank = 0; rank < min(512u, n_complete); ++rank) {
             float best = -INFINITY;
-            uint best_block = blocks;
-            for (uint b = 0; b < blocks; ++b) {
+            uint best_block = a.blocks;
+            for (uint b = 0; b < n_complete; ++b) {
                 if (keep[b]) continue;
-                if (scores[b] > best || (scores[b] == best && b < best_block)) {
-                    best = scores[b];
+                const float score = scores[row * a.blocks + b];
+                if (score > best || (score == best && b < best_block)) {
+                    best = score;
                     best_block = b;
                 }
             }
-            if (best_block < blocks) keep[best_block] = 1;
+            if (best_block < n_complete) keep[best_block] = 1;
         }
     }
-    if (kv_len % 4) keep[blocks] = 1;
+    if (left_pad[batch] + n_complete * 4 <= qpos) keep[n_complete] = 1;
 }
+
 kernel void q4mlx_indexer_expand(device const uchar* selected [[buffer(0)]], device uchar* keep [[buffer(1)]],
-                                  constant uint& seq [[buffer(2)]], constant uint& kv_len [[buffer(3)]],
+                                  device const uint* left_pad [[buffer(2)]], constant Q4MLXIndexerArgs& a [[buffer(3)]],
                                   uint2 gid [[thread_position_in_grid]]) {
-    const uint row = gid.y, t = gid.x;
-    if (row >= seq || t >= kv_len) return;
-    const uint blocks = (kv_len + 3) / 4;
-    keep[row * kv_len + t] = selected[row * (blocks + 1) + t / 4];
+    const uint t = gid.x, row = gid.y;
+    if (row >= a.batch * a.seq || t >= a.kv_len) return;
+    const uint batch = row / a.seq, qpos = a.offset + row % a.seq;
+    const uint pad = left_pad[batch], n_complete = min((qpos + 1) / 4, a.blocks);
+    bool visible = false;
+    if (t >= pad && t <= qpos) {
+        if (t < pad + n_complete * 4) {
+            const uint block = (t - pad) / 4;
+            visible = selected[row * (a.blocks + 1) + block] != 0;
+        } else if (t >= pad + n_complete * 4) visible = true;
+    }
+    keep[row * a.kv_len + t] = visible ? 1 : 0;
 }
 
 // QSA keep mask is [batch, query, kv_len]; complete blocks and the own trailing partial block are visible.

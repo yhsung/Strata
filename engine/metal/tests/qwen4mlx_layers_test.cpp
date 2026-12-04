@@ -154,27 +154,79 @@ void rope_gpu(mtl::Context& c, const mtl::Pipeline& rope) {
         compare(std::vector<float>(xb.as<float>(), xb.as<float>() + x.size()), expected, "split-half partial RoPE", 5e-5f);
     }
 }
+void mlx_fixture_gpu(mtl::Context& c, const mtl::Pipeline& gdn_norm, const mtl::Pipeline& index_norm,
+                    const mtl::Pipeline& rope) {
+    struct GdnArgs { uint32_t dim; float eps, scale; };
+    struct IndexArgs { uint32_t dim, vectors; float eps; };
+    constexpr uint32_t dim = 128;
+    std::vector<float> x(dim), weight(dim);
+    for (uint32_t i = 0; i < dim; ++i) {
+        x[i] = float(int(i % 17) - 8) * 0.03125f;
+        weight[i] = 0.5f + float(i % 7) * 0.0625f;
+    }
+    auto xb = upload(c, x), qb = upload(c, std::vector<float>(dim)), kb = upload(c, std::vector<float>(dim));
+    const float eps = 1e-6f / dim, inv = 1.0f / std::sqrt(float(dim));
+    GdnArgs qa{dim, eps, inv * inv}, ka{dim, eps, inv};
+    c.run({dispatch(gdn_norm, {mtl::Arg::B(xb), mtl::Arg::B(qb), mtl::Arg::V(qa)}, 1, 1, 1, 32),
+           dispatch(gdn_norm, {mtl::Arg::B(xb), mtl::Arg::B(kb), mtl::Arg::V(ka)}, 1, 1, 1, 32)});
+    const float gdn_q[] = {-0.0127827479f, -0.0111849047f, -0.00958706066f, -0.00798921753f,
+                           -0.00639137393f, -0.00479353033f, -0.00319568696f, -0.00159784348f};
+    const float gdn_k[] = {-0.144620284f, -0.126542747f, -0.10846521f, -0.0903876796f,
+                           -0.0723101422f, -0.0542326048f, -0.0361550711f, -0.0180775356f};
+    for (uint32_t i = 0; i < 8; ++i) {
+        check(near(qb.as<float>()[i], gdn_q[i], 2e-6f), "mx.fast.rms_norm GDN q fixture");
+        check(near(kb.as<float>()[i], gdn_k[i], 2e-6f), "mx.fast.rms_norm GDN k fixture");
+    }
+    auto ix = std::vector<float>(dim);
+    for (uint32_t i = 0; i < dim; ++i) ix[i] = float(int(i % 11) - 5) * 0.0625f;
+    auto ixb = upload(c, ix), wb = upload(c, weight), iyb = upload(c, std::vector<float>(dim));
+    IndexArgs ia{dim, 1, 1e-6f};
+    c.run({dispatch(index_norm, {mtl::Arg::B(ixb), mtl::Arg::B(wb), mtl::Arg::B(iyb), mtl::Arg::V(ia)}, 1, 1, 1, 32)});
+    const float indexer_norm[] = {-0.794918418f, -0.715426564f, -0.596188784f, -0.437205106f,
+                                  -0.238475516f, 0.0f, 0.278221428f, 0.317967355f};
+    for (uint32_t i = 0; i < 8; ++i)
+        check(near(iyb.as<float>()[i], indexer_norm[i], 2e-6f), "mx.fast.rms_norm indexer Q/K fixture");
+    struct RopeArgs { uint32_t heads, head_dim, rotary_dim, offset; float base, position_scale; } ra{1,256,64,5,1e7f,1};
+    auto r = std::vector<float>(256);
+    for (uint32_t i = 0; i < r.size(); ++i) r[i] = float(int(i % 19) - 9) * 0.125f;
+    auto rb = upload(c, r);
+    c.run({dispatch(rope, {mtl::Arg::B(rb), mtl::Arg::V(ra)}, 32, 1, 1, 32)});
+    const float rope_golden[] = {0.160342276f, 0.917906523f, -0.504955888f, -1.11908305f,
+                                 -1.10958672f, -0.90108037f, -0.0927183405f, -0.100692704f,
+                                 -0.0468089581f, 0.040278405f, 0.145223707f, 0.259761721f};
+    for (uint32_t i = 0; i < 12; ++i)
+        check(near(rb.as<float>()[i], rope_golden[i], 2e-6f), "mx.fast.rope split-half fixture");
+}
 
-void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline& rope,
-                 const mtl::Pipeline& score, const mtl::Pipeline& select, const mtl::Pipeline& expand,
+void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline& norm,
+                 const mtl::Pipeline& rope, const mtl::Pipeline& score,
+                 const mtl::Pipeline& select, const mtl::Pipeline& expand,
                  const mtl::Pipeline& clear_values) {
-    constexpr uint32_t dim = 128, heads = 4, raw_dim = dim * heads;
+    constexpr uint32_t dim = 128, heads = 4, raw_dim = dim * heads, seq = 2;
     struct RopeArgs { uint32_t heads, head_dim, rotary_dim, offset; float base, position_scale; };
+    struct NormArgs { uint32_t dim, vectors; float eps; };
+    struct ScoreArgs { uint32_t batch, seq, blocks, dim; };
+    struct SelectArgs { uint32_t batch, seq, blocks, kv_len, offset; };
+    struct ExpandArgs { uint32_t batch, seq, blocks, kv_len, offset; };
     std::vector<float> cache_values(raw_dim, 1.0f);
     auto cache = upload(c, cache_values);
     uint32_t nvalues = raw_dim;
     c.run({dispatch(clear_values, {mtl::Arg::B(cache), mtl::Arg::V(nvalues)}, (nvalues + 127) / 128, 1, 1, 128)});
     check(std::all_of(cache.as<float>(), cache.as<float>() + raw_dim, [](float x) { return x == 0.0f; }),
           "indexer clears cached values");
-    for (uint32_t kv : {2049u, 4096u}) {
-        const uint32_t blocks = kv / 4;
+    std::vector<float> norm_weight(dim);
+    for (uint32_t i = 0; i < dim; ++i) norm_weight[i] = 0.7f + float(i % 9) * 0.05f;
+    auto nwb = upload(c, norm_weight);
+    const uint32_t pad = 0;
+    auto pads = upload(c, std::vector<uint32_t>{pad});
+    for (uint32_t kv : {2047u, 2048u, 2049u, 2052u, 4096u, 4100u}) {
+        const uint32_t blocks = kv / 4, offset = kv - seq;
         auto raw = fixture(size_t(kv) * raw_dim, 0.15f);
-        // Activation inputs represent BF16 cached raw keys.
         for (auto& x : raw) x = from_bf16(to_bf16(x));
-        auto pooled = std::vector<float>(size_t(blocks) * raw_dim);
+        std::vector<float> pooled(size_t(blocks) * raw_dim);
         auto rb = upload(c, raw), pb = upload(c, pooled);
-        uint32_t d = raw_dim;
-        c.run({dispatch(pool, {mtl::Arg::B(rb), mtl::Arg::B(pb), mtl::Arg::V(blocks), mtl::Arg::V(d)},
+        uint32_t rawd = raw_dim;
+        c.run({dispatch(pool, {mtl::Arg::B(rb), mtl::Arg::B(pb), mtl::Arg::V(blocks), mtl::Arg::V(rawd)},
                         (raw_dim + 127) / 128, blocks, 1, 128)});
         for (uint32_t b = 0; b < blocks; ++b) for (uint32_t j = 0; j < raw_dim; ++j) {
             const float mean = (raw[(b * 4) * raw_dim + j] + raw[(b * 4 + 1) * raw_dim + j] +
@@ -182,63 +234,118 @@ void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline
             pooled[b * raw_dim + j] = from_bf16(to_bf16(mean));
         }
         compare(std::vector<float>(pb.as<float>(), pb.as<float>() + pooled.size()), pooled, "indexer FP32 pool then BF16 cast");
-        RopeArgs ra{heads, dim, 64, 0, 1.0e7f, 4.0f};
-        c.run({dispatch(rope, {mtl::Arg::B(pb), mtl::Arg::V(ra)}, 32, heads, blocks, 32)});
+        NormArgs kna{dim, blocks * heads, 1e-6f};
+        auto k_normed = std::vector<float>(pooled.size());
+        auto knb = upload(c, k_normed);
+        c.run({dispatch(norm, {mtl::Arg::B(pb), mtl::Arg::B(nwb), mtl::Arg::B(knb), mtl::Arg::V(kna)},
+                        blocks * heads, 1, 1, 32)});
+        for (uint32_t v = 0; v < blocks * heads; ++v) {
+            float ss = 0;
+            for (uint32_t i = 0; i < dim; ++i) ss = std::fma(pooled[v * dim + i], pooled[v * dim + i], ss);
+            const float r = 1.0f / std::sqrt(ss / dim + 1e-6f);
+            for (uint32_t i = 0; i < dim; ++i) k_normed[v * dim + i] = pooled[v * dim + i] * r * norm_weight[i];
+        }
+        compare(std::vector<float>(knb.as<float>(), knb.as<float>() + k_normed.size()), k_normed, "indexer pooled K RMSNorm", 1e-4f);
+        RopeArgs kra{heads, dim, 64, 0, 1.0e7f, 4.0f};
+        c.run({dispatch(rope, {mtl::Arg::B(knb), mtl::Arg::V(kra)}, 32, heads, blocks, 32)});
         for (uint32_t b = 0; b < blocks; ++b) for (uint32_t h = 0; h < heads; ++h)
             for (uint32_t i = 0; i < 32; ++i) {
                 const float theta = float(b * 4) / std::pow(1.0e7f, 2.0f * i / 64.0f);
                 const size_t base = size_t(b) * raw_dim + h * dim;
-                const float l = pooled[base + i], r = pooled[base + i + 32];
-                pooled[base + i] = l * std::cos(theta) - r * std::sin(theta);
-                pooled[base + i + 32] = r * std::cos(theta) + l * std::sin(theta);
+                const float l = k_normed[base + i], r = k_normed[base + i + 32];
+                k_normed[base + i] = l * std::cos(theta) - r * std::sin(theta);
+                k_normed[base + i + 32] = r * std::cos(theta) + l * std::sin(theta);
             }
-        auto query = fixture(raw_dim, 0.2f);
-        RopeArgs qa{heads, dim, 64, kv - 1, 1.0e7f, 1.0f};
-        auto qb = upload(c, query);
-        c.run({dispatch(rope, {mtl::Arg::B(qb), mtl::Arg::V(qa)}, 32, heads, 1, 32)});
-        for (uint32_t h = 0; h < heads; ++h) for (uint32_t i = 0; i < 32; ++i) {
-            const float theta = float(kv - 1) / std::pow(1.0e7f, 2.0f * i / 64.0f);
-            const float l = query[h * dim + i], r = query[h * dim + i + 32];
-            query[h * dim + i] = l * std::cos(theta) - r * std::sin(theta);
-            query[h * dim + i + 32] = r * std::cos(theta) + l * std::sin(theta);
+        const uint32_t qcount = seq * heads;
+        auto query = fixture(size_t(seq) * raw_dim, 0.2f), q_normed = std::vector<float>(query.size());
+        auto qb = upload(c, query), qnb = upload(c, q_normed);
+        NormArgs qna{dim, qcount, 1e-6f};
+        c.run({dispatch(norm, {mtl::Arg::B(qb), mtl::Arg::B(nwb), mtl::Arg::B(qnb), mtl::Arg::V(qna)},
+                        qcount, 1, 1, 32)});
+        for (uint32_t v = 0; v < qcount; ++v) {
+            float ss = 0;
+            for (uint32_t i = 0; i < dim; ++i) ss = std::fma(query[v * dim + i], query[v * dim + i], ss);
+            const float r = 1.0f / std::sqrt(ss / dim + 1e-6f);
+            for (uint32_t i = 0; i < dim; ++i) q_normed[v * dim + i] = query[v * dim + i] * r * norm_weight[i];
         }
-        std::vector<float> scores(blocks);
+        compare(std::vector<float>(qnb.as<float>(), qnb.as<float>() + q_normed.size()), q_normed, "indexer Q RMSNorm", 1e-4f);
+        RopeArgs qra{heads, dim, 64, offset, 1.0e7f, 1.0f};
+        c.run({dispatch(rope, {mtl::Arg::B(qnb), mtl::Arg::V(qra)}, 32, heads, seq, 32)});
+        for (uint32_t s = 0; s < seq; ++s) for (uint32_t h = 0; h < heads; ++h)
+            for (uint32_t i = 0; i < 32; ++i) {
+                const float theta = float(offset + s) / std::pow(1.0e7f, 2.0f * i / 64.0f);
+                const size_t base = size_t(s) * raw_dim + h * dim;
+                const float l = q_normed[base + i], r = q_normed[base + i + 32];
+                q_normed[base + i] = l * std::cos(theta) - r * std::sin(theta);
+                q_normed[base + i + 32] = r * std::cos(theta) + l * std::sin(theta);
+            }
+        std::vector<float> scores(size_t(seq) * blocks);
         auto sb = upload(c, scores);
-        const float score_scale = 1.0f / std::sqrt(float(dim));
-        for (uint32_t b = 0; b < blocks; ++b) {
+        ScoreArgs score_args{1, seq, blocks, dim};
+        c.run({dispatch(score, {mtl::Arg::B(qnb), mtl::Arg::B(knb), mtl::Arg::B(sb), mtl::Arg::V(score_args)},
+                        blocks, seq, 1, 1)});
+        for (uint32_t s = 0; s < seq; ++s) for (uint32_t b = 0; b < blocks; ++b) {
             float total = 0;
             for (uint32_t h = 0; h < heads; ++h) {
                 float dot = 0;
-                for (uint32_t i = 0; i < dim; ++i) dot = std::fma(query[h * dim + i], pooled[b * raw_dim + h * dim + i], dot);
+                for (uint32_t i = 0; i < dim; ++i)
+                    dot = std::fma(q_normed[s * raw_dim + h * dim + i], k_normed[b * raw_dim + h * dim + i], dot);
                 total += std::max(dot, 0.0f);
             }
-            scores[b] = total * score_scale;
+            scores[s * blocks + b] = total / std::sqrt(float(dim));
         }
-        uint32_t nblocks = blocks;
-        c.run({dispatch(score, {mtl::Arg::B(qb), mtl::Arg::B(pb), mtl::Arg::B(sb), mtl::Arg::V(nblocks), mtl::Arg::V(dim)},
-                        (blocks + 31) / 32, 1, 1, 32)});
-        compare(std::vector<float>(sb.as<float>(), sb.as<float>() + blocks), scores, "indexer ReLU multihead scores", 1e-4f);
-        std::vector<uint8_t> keep(blocks + 1);
-        auto kb = upload(c, keep);
-        c.run({dispatch(select, {mtl::Arg::B(sb), mtl::Arg::B(kb), mtl::Arg::V(nblocks), mtl::Arg::V(kv)}, 1, 1, 1, 32)});
-        std::vector<uint8_t> expected(blocks + 1, 0);
-        std::vector<uint32_t> order(blocks);
-        for (uint32_t i = 0; i < blocks; ++i) order[i] = i;
-        if (kv <= 2048) std::fill(expected.begin(), expected.begin() + blocks, uint8_t(1));
-        else {
-            std::stable_sort(order.begin(), order.end(), [&](auto l, auto r) { return scores[l] > scores[r]; });
-            for (uint32_t i = 0; i < std::min(512u, blocks); ++i) expected[order[i]] = 1;
+        compare(std::vector<float>(sb.as<float>(), sb.as<float>() + scores.size()), scores,
+                "indexer score after Q/K norm and RoPE", 2e-4f);
+        std::vector<uint8_t> selected(size_t(seq) * (blocks + 1));
+        auto selb = upload(c, selected);
+        SelectArgs sa{1, seq, blocks, kv, offset};
+        c.run({dispatch(select, {mtl::Arg::B(sb), mtl::Arg::B(selb), mtl::Arg::B(pads), mtl::Arg::V(sa)},
+                        seq, 1, 1, 32)});
+        std::vector<uint8_t> expected(selected.size());
+        for (uint32_t s = 0; s < seq; ++s) {
+            const uint32_t qpos = offset + s, ncomplete = std::min((qpos + 1) / 4, blocks);
+            std::vector<uint32_t> order(ncomplete);
+            for (uint32_t b = 0; b < ncomplete; ++b) order[b] = b;
+            const size_t row = size_t(s) * (blocks + 1);
+            if (kv <= 2048) {
+                std::fill(expected.begin() + row, expected.begin() + row + ncomplete, uint8_t(1));
+            } else {
+                std::stable_sort(order.begin(), order.end(), [&](auto l, auto r) { return scores[s * blocks + l] > scores[s * blocks + r]; });
+                for (uint32_t i = 0; i < std::min(512u, ncomplete); ++i) expected[row + order[i]] = 1;
+            }
+            if (pad + ncomplete * 4 <= qpos) expected[row + ncomplete] = 1;
         }
-        if (kv % 4) expected[blocks] = 1;
-        check(std::equal(expected.begin(), expected.end(), kb.as<uint8_t>()), "indexer exact top512 and own tail mask");
-        std::vector<uint8_t> keep_tokens(kv);
-        auto ktb = upload(c, keep_tokens);
-        uint32_t seq = 1;
-        c.run({dispatch(expand, {mtl::Arg::B(kb), mtl::Arg::B(ktb), mtl::Arg::V(seq), mtl::Arg::V(kv)},
-                        (kv + 127) / 128, 1, 1, 128)});
-        for (uint32_t t = 0; t < kv; ++t)
-            check(ktb.as<uint8_t>()[t] == expected[t / 4], "indexer full token keep mask");
+        check(std::equal(expected.begin(), expected.end(), selb.as<uint8_t>()), "per-query visible top512 block selection");
+        std::vector<uint8_t> keep(size_t(seq) * kv);
+        auto keepb = upload(c, keep);
+        ExpandArgs ea{1, seq, blocks, kv, offset};
+        c.run({dispatch(expand, {mtl::Arg::B(selb), mtl::Arg::B(keepb), mtl::Arg::B(pads), mtl::Arg::V(ea)},
+                        (kv + 127) / 128, seq, 1, 128)});
+        for (uint32_t s = 0; s < seq; ++s) {
+            const uint32_t qpos = offset + s, ncomplete = std::min((qpos + 1) / 4, blocks);
+            for (uint32_t t = 0; t < kv; ++t) {
+                bool visible = false;
+                if (t >= pad && t <= qpos) {
+                    if (t < pad + ncomplete * 4)
+                        visible = expected[size_t(s) * (blocks + 1) + (t - pad) / 4] != 0;
+                    else visible = true;
+                }
+                check(keepb.as<uint8_t>()[size_t(s) * kv + t] == uint8_t(visible),
+                      "per-query token mask includes complete blocks and own partial block");
+            }
+        }
     }
+    const uint32_t pad_case = 1, kv_case = 12, blocks_case = 3, offset_case = 6;
+    auto pad_buffer = upload(c, std::vector<uint32_t>{pad_case});
+    auto score_buffer = upload(c, std::vector<float>(blocks_case, 0.0f));
+    std::vector<uint8_t> selected_case(blocks_case + 1), keep_case(kv_case);
+    auto selected_buffer = upload(c, selected_case), keep_buffer = upload(c, keep_case);
+    SelectArgs select_args{1, 1, blocks_case, kv_case, offset_case};
+    ExpandArgs expand_args{1, 1, blocks_case, kv_case, offset_case};
+    c.run({dispatch(select, {mtl::Arg::B(score_buffer), mtl::Arg::B(selected_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(select_args)}, 1, 1, 1, 32),
+           dispatch(expand, {mtl::Arg::B(selected_buffer), mtl::Arg::B(keep_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(expand_args)}, 1, 1, 1, 128)});
+    for (uint32_t t = 0; t < kv_case; ++t)
+        check(keep_buffer.as<uint8_t>()[t] == uint8_t(t >= 1 && t <= 6), "left-padded partial block visibility");
 }
 
 void attention_gpu(mtl::Context& c, const mtl::Pipeline& attn) {
@@ -281,9 +388,11 @@ void hyper_gpu(mtl::Context& c, const mtl::Pipeline& norm, const mtl::Pipeline& 
                const mtl::Pipeline& mix, const mtl::Pipeline& combine) {
     constexpr uint32_t streams = 4, hidden = 2048, rank = 256;
     struct Args { uint32_t hidden, streams, rank; float eps; } a{hidden, streams, rank, 1e-6f};
-    auto x = fixture(size_t(streams) * hidden, 0.2f);
-    auto weight = fixture(x.size(), 0.4f);
-    std::vector<float> xn(x.size());
+    std::vector<float> x(size_t(streams) * hidden), weight(x.size()), xn(x.size());
+    for (uint32_t s = 0; s < streams; ++s) for (uint32_t d = 0; d < hidden; ++d) {
+        x[s * hidden + d] = float(int((d * 3 + s * 5) % 29) - 14) * 0.03125f;
+        weight[s * hidden + d] = 0.75f + float(d % 5) * 0.0625f;
+    }
     auto xb = upload(c, x), wb = upload(c, weight), xnb = upload(c, xn);
     c.run({dispatch(norm, {mtl::Arg::B(xb), mtl::Arg::B(wb), mtl::Arg::B(xnb), mtl::Arg::V(a)}, 1, streams, 1, 256)});
     for (uint32_t s = 0; s < streams; ++s) {
@@ -292,6 +401,10 @@ void hyper_gpu(mtl::Context& c, const mtl::Pipeline& norm, const mtl::Pipeline& 
         for (uint32_t d = 0; d < hidden; ++d) xn[s * hidden + d] = x[s * hidden + d] * weight[s * hidden + d] * r;
     }
     compare(std::vector<float>(xnb.as<float>(), xnb.as<float>() + xn.size()), xn, "grouped four-stream hc_norm");
+    const float hc_golden[] = {-1.2553618f, -1.06855202f, -0.836907864f, -0.560429335f,
+                               -0.239116535f, 0.0896686986f, 0.388564378f, 0.732294381f};
+    for (uint32_t i = 0; i < 8; ++i)
+        check(near(xnb.as<float>()[i], hc_golden[i], 2e-6f), "mx.fast.rms_norm grouped hc_norm fixture");
     auto down_w = std::vector<float>(size_t(rank + streams) * streams * hidden, 0.0f);
     for (uint32_t r = 0; r < rank + streams; ++r)
         for (uint32_t i = 0; i < streams * hidden; ++i)
@@ -345,13 +458,15 @@ int main() {
         auto p = [&](const char* n) { return ctx.pipeline(lib, n); };
         auto conv=p("q4mlx_gdn_conv_split"), norm=p("q4mlx_gdn_normalize_qk"), step=p("q4mlx_gdn_step");
         auto gated=p("q4mlx_gdn_rms_gated"), rope=p("q4mlx_rope"), pool=p("q4mlx_indexer_pool");
+        auto index_norm=p("q4mlx_indexer_norm");
         auto score=p("q4mlx_indexer_score"), select=p("q4mlx_indexer_select"), expand=p("q4mlx_indexer_expand");
         auto clear_values=p("q4mlx_indexer_clear_values");
         auto attn=p("q4mlx_attn"), hn=p("q4mlx_hc_norm"), hd=p("q4mlx_hc_down");
         auto hm=p("q4mlx_hc_mix"), hc=p("q4mlx_hc_combine");
         gdn_gpu(ctx, conv, norm, step, gated);
         rope_gpu(ctx, rope);
-        indexer_gpu(ctx, pool, rope, score, select, expand, clear_values);
+        mlx_fixture_gpu(ctx, norm, index_norm, rope);
+        indexer_gpu(ctx, pool, index_norm, rope, score, select, expand, clear_values);
         attention_gpu(ctx, attn);
         hyper_gpu(ctx, hn, hd, hm, hc);
         std::puts("qwen4mlx Task 4 GPU parity passed");
