@@ -24,8 +24,8 @@ What this pins (and why each case exists):
 * effort mapping: the template accepts exactly {xhigh, high, low, off};
   enable_thinking=true with off (and =false with xhigh/high/low) must be
   rejected before the render, and enable_thinking=false means off.
-* decode safety: the pack pads the 243 unused ids (248077..248319) so an
-  engine-emitted id there decodes instead of raising IndexError.
+* decode safety: reserved ids 248077..248319 decode as empty, exactly as HF,
+  not fake `<|unused_N|>` strings.
 
 Run: terminal/.venv-qwen4mlx/bin/python -m pytest engine/metal/tests/test_qwen4mlx_text.py
 (model weights are never loaded; the oracle needs only the tokenizer files).
@@ -176,13 +176,28 @@ def test_effort_conflicts_rejected():
     assert qd.template_kwargs({}).get("reasoning_effort") is None  # template defaults to high
 
 
-def test_decode_never_crashes(pack):
+def test_decode_never_crashes(hf, pack):
     for text in CORPUS:
         ids = pack.encode(text, parse_special=False)
         assert pack.decode(ids) == text
-    # Every special decodes; the padded unused range (243 ids) decodes too.
+    # Every special decodes; HF-reserved unused ids decode as empty.
     assert pack.decode([248044, 248045, 248046, 248058, 248068, 248069]) != ""
-    assert pack.decode([248077, 248100, 248319]) != ""
+    for reserved in (248077, 248100, 248319):
+        assert hf.decode([reserved]) == ""
+        assert pack.decode([reserved]) == ""
+
+
+def test_done_integer_fields_accept_integral_decimals():
+    """The cancel/DONE parser must never turn an integral decimal field into a ValueError/400."""
+    from serve.server import StrataEngine
+    engine = StrataEngine.__new__(StrataEngine)
+    engine._parse_done("DONE 0.0 30.0 36.0 0.0 cancel 0.0 0.0 0.0 0 0 0 0 0.0 30 0")
+    assert engine.last["generated"] == 0
+    assert engine.last["prompt_tokens"] == 30
+    assert engine.last["finish"] == "cancel"
+    assert engine.last["drafts_accepted"] == 0
+    assert engine.last["drafts_offered"] == 0
+    assert engine.last["reused"] == 0
 
 def test_bos_eos_constants():
     assert qd.BOS == 248044

@@ -120,5 +120,16 @@ def load_pack_tokenizer(pack_dir):
         cfg = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
     except OSError:
         cfg = {}
-    return ST.Tokenizer([str(t) for t in tokens], merges, types,
+    tok = ST.Tokenizer([str(t) for t in tokens], merges, types,
                         cfg.get("pre") or "qwen35", cfg.get("special_ids") or None)
+    # HF reserves ids 248077..248319 in the checkpoint-vocab hole.  Its
+    # decode returns b"" for every one (a config-row padding range, not a
+    # fake `<|unused_N|>` token).  Keep the sentinel names only as pack
+    # layout strings, but make token_bytes/decode return empty at runtime.
+    original_token_bytes = tok.token_bytes
+    def qwen4_token_bytes(i: int) -> bytes:
+        if 248077 <= i <= 248319:
+            return b""
+        return original_token_bytes(i)
+    tok.token_bytes = qwen4_token_bytes
+    return tok

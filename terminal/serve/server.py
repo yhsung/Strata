@@ -1241,25 +1241,39 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+        def done_int(v, default=0):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                try:
+                    x = float(v)
+                    return int(x) if math.isfinite(x) and x.is_integer() else default
+                except (TypeError, ValueError, OverflowError):
+                    return default
+        def done_float(v, default=0.0):
+            try:
+                return float(v)
+            except (TypeError, ValueError, OverflowError):
+                return default
+        self.last = {"generated": done_int(f[1] if len(f) > 1 else 0),
+                     "prompt_tokens": done_int(f[2] if len(f) > 2 else 0),
+                     "prompt_ms": done_float(f[3] if len(f) > 3 else 0),
+                     "decode_ms": done_float(f[4] if len(f) > 4 else 0),
+                     "finish": f[5] if len(f) > 5 else "cancel"}
+        if len(f) >= 9:
+            self.last.update(drafts_accepted=done_int(f[6]), drafts_offered=done_int(f[7]), reused=done_int(f[8]))
+        if len(f) >= 11:
+            self.last.update(hits=done_int(f[9]), lookups=done_int(f[10]))
+        if len(f) >= 14:
+            self.last.update(ram_blobs=done_int(f[11]), file_blobs=done_int(f[12]), file_mb=done_float(f[13]))
+        if len(f) >= 15:
+            self.last.update(prompt_read=done_int(f[14]))
+        if len(f) >= 16:
+            self.last.update(offloaded=done_int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
-                try:
-                    self.last[key] = int(value)
-                except ValueError:
-                    pass
+                self.last[key] = done_int(value)
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -8270,6 +8284,10 @@ def make_handler(svc: Service):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+            except GeneratorExit:
+                self._note(outcome="disconnected")
+                svc.note_client_disconnect(cancel)
+                chunks.close()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine

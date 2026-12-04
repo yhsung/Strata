@@ -86,7 +86,9 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int = 248044, e
     merges = [m if isinstance(m, str) else " ".join(m) for m in tok["model"]["merges"]]
     if len(merges) != N_MERGES:
         raise NotQwen4MlxTokenizer(f"expected {N_MERGES} merges, got {len(merges)}")
-    # Pad the 243 unnamed rows (see module docstring): distinct NORMAL tokens.
+    # Pad the 243 unnamed rows (see module docstring).  The names below are
+    # layout sentinels only; load_pack_tokenizer() makes token_bytes/decode
+    # return b"" for 248077..248319, exactly as HF does.
     for i in range(size, VOCAB_SIZE):
         tokens.append(f"<|unused_{i}|>")
         types.append(1)
