@@ -191,14 +191,19 @@ def test_done_integer_fields_accept_integral_decimals():
     """DONE reuse field 8 is 0; field 14 is prompt-read/prompt-fresh count."""
     from serve.server import StrataEngine
     engine = StrataEngine.__new__(StrataEngine)
-    engine._parse_done("DONE 0 30 36.0 0.0 cancel 0 0 0 0 0 0 0 0.0 30 0")
+    engine._parse_done("DONE 0.0 30.0 36.0 0.0 cancel 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 30.0 0.0")
     assert engine.last["generated"] == 0
     assert engine.last["prompt_tokens"] == 30
     assert engine.last["finish"] == "cancel"
     assert engine.last["drafts_accepted"] == 0
     assert engine.last["drafts_offered"] == 0
     assert engine.last["reused"] == 0
+    assert engine.last["hits"] == 0
+    assert engine.last["lookups"] == 0
+    assert engine.last["ram_blobs"] == 0
+    assert engine.last["file_blobs"] == 0
     assert engine.last["prompt_read"] == 30
+    assert engine.last["offloaded"] == 0
 
 
 def test_live_qwen4_startup_routes_through_dialect():
@@ -207,6 +212,15 @@ def test_live_qwen4_startup_routes_through_dialect():
     tok = load_serve_tokenizer({"arch": "qwen4_moe"}, PACK_DIR)
     for reserved in (248077, 248100, 248319):
         assert tok.decode([reserved]) == ""
+def test_generic_holey_pack_is_rejected(tmp_path):
+    """Generic startup packs cannot keep missing slots as None token entries."""
+    from serve.server import load_serve_tokenizer
+    (tmp_path / "vocab.json").write_text('{"<a>": 0, "<c>": 2}', encoding="utf-8")
+    (tmp_path / "merges.txt").write_text("", encoding="utf-8")
+    (tmp_path / "token_type.json").write_text("[1,1,1]", encoding="utf-8")
+    (tmp_path / "tokenizer.json").write_text('{"pre":"qwen35","special_ids":{}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="hole|missing|without"):
+        load_serve_tokenizer({"arch": "qwen35moe"}, tmp_path)
 
 def test_qwen4_cancel_done_reserve_field14_prompt_read():
     source = (WORKTREE / "engine/metal/src/qwen4mlx/qwen4mlx_serve.cpp").read_text(encoding="utf-8")

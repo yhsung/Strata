@@ -1272,8 +1272,16 @@ class StrataEngine:
             self.last.update(offloaded=done_int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed"):
-                self.last[key] = done_int(value)
+            if not eq:
+                continue
+            if key == "chunk":
+                x = done_int(value, default=-1)
+                if x is not None and x > 0:
+                    self.last[key] = x
+            elif key == "experts_streamed":
+                x = done_int(value, default=-1)
+                if x is not None and x >= 0:
+                    self.last[key] = x
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -9164,11 +9172,21 @@ def load_serve_tokenizer(cfg: dict, tpath: Path):
     import json
     import strata_tokenizer as ST
     vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
+    size = max(vocab.values()) + 1 if vocab else 0
+    if size <= 0:
+        raise ValueError("generic tokenizer pack has a missing or empty vocabulary")
+    if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 or i >= size for i in vocab.values()):
+        raise ValueError("generic tokenizer pack has invalid vocabulary ids")
+    tokens = [None] * size
     for text, i in vocab.items():
         tokens[i] = text
+    hole = next((i for i, text in enumerate(tokens) if text is None), None)
+    if hole is not None:
+        raise ValueError(f"generic tokenizer pack has a hole at vocabulary id {hole}; missing slots are not permitted")
     merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
     types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
+    if not isinstance(types, list) or len(types) != size:
+        raise ValueError(f"generic tokenizer pack has missing or mismatched token_type entries (expected {size}, got {len(types) if isinstance(types, list) else 'non-list'})")
     try:
         tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
