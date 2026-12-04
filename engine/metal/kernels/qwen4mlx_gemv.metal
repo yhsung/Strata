@@ -42,3 +42,15 @@ kernel void q4mlx_gemv(const device uint* packed [[buffer(0)]],
         }
     }
 }
+
+struct Q4MLXDirectArgs { uint n_in, n_out; };
+kernel void q4mlx_gemv_bf16(device const ushort* packed [[buffer(0)]], device const float* input [[buffer(1)]],
+                            device float* output [[buffer(2)]], constant Q4MLXDirectArgs& a [[buffer(3)]],
+                            uint row [[thread_position_in_grid]]) {
+    if (row >= a.n_out) return;
+    float sum = 0.0f;
+    const uint base = row * a.n_in;
+    for (uint i = 0; i < a.n_in; ++i)
+        sum = fma(as_type<float>(uint(packed[base + i]) << 16), input[i], sum);
+    output[row] = sum;
+}
