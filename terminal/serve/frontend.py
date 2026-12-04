@@ -187,7 +187,7 @@ _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
+    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Qwen4-35B-A3B, Hy4-Flash, or Inkling-2-Mini."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -198,6 +198,10 @@ def use_family(family: str | None) -> None:
     if family == "inkling2":
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
+        return
+    if family == "qwen4mlx":
+        from serve import qwen4mlx_dialect
+        EFFORT.update(qwen4mlx_dialect.EFFORT)
         return
     EFFORT.update(_EFFORT_QWEN)
 
@@ -215,6 +219,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "inkling2":
         from serve import inkling_dialect
         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
+    if _FAMILY == "qwen4mlx":
+        from serve import qwen4mlx_dialect
+        return {"reasoning_effort": qwen4mlx_dialect.normalize_effort(value)}
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -228,6 +235,8 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
+    if _FAMILY == "qwen4mlx":                                 # Qwen4 has no medium: a budget is low or high
+        return {"reasoning_effort": "low" if n < 2048 else "high"}
     level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
     return {"reasoning_effort": level}
 

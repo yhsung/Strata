@@ -33,5 +33,8 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+// Task 6 text-service loop (qwen4mlx_serve.cpp): the READY / GEN / PP / T /
+// DONE / ERR stdio contract serve needs.  Returns the process exit code.
+int serve_main(const std::string& model_dir, int ctx);
 
 }  // namespace qwen4mlx

@@ -264,7 +264,7 @@ target_compile_definitions(strata_qwen4mlx_metal PRIVATE STRATA_METAL_ROOT_DIR="
 target_compile_definitions(strata_qwen4mlx_metal PRIVATE STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(strata_qwen4mlx_metal PUBLIC mtl_rt)
 
-add_executable(strata-qwen4mlx-metal src/qwen4mlx/qwen4mlx_metal_main.cpp)
+add_executable(strata-qwen4mlx-metal src/qwen4mlx/qwen4mlx_metal_main.cpp src/qwen4mlx/qwen4mlx_serve.cpp)
 target_include_directories(strata-qwen4mlx-metal PRIVATE src)
 target_compile_definitions(strata-qwen4mlx-metal PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(strata-qwen4mlx-metal PRIVATE strata_qwen4mlx_metal)

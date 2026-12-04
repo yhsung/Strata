@@ -334,6 +334,7 @@ from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
+from serve import qwen4mlx_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -5434,6 +5435,8 @@ class Service:
             on = bool(tk["enable_thinking"])
             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
             return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=on)
+        if self.model_arch == "qwen4_moe":                # Qwen4-35B-A3B: its template reads reasoning_effort xhigh | high | low | off (serve/qwen4mlx_dialect.py); effort_end's tail turn is Flash-Next wording and never applies
+            return self.template.render(messages, tools=tools, **qwen4mlx_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -9499,11 +9502,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "qwen4mlx" if svc.model_arch == "qwen4_moe" else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.model_arch == "qwen4_moe":               # Qwen4-35B-A3B: the Qwen spelling is already the model's own (serve/qwen4mlx_dialect.py)
+            svc._force_text = qwen4mlx_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
@@ -9548,10 +9553,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     from serve.keepawake import KeepAwake
     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
-        try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
-        except ValueError as e:
-            raise SystemExit(f"[strata] config {e}")
+        if (cfg.get("arch") or "") == "qwen4_moe":      # Qwen4-35B-A3B: xhigh | high | low | off (serve/qwen4mlx_dialect.py), not the Qwen none/low/medium/high words
+            try:
+                svc.config_effort = qwen4mlx_dialect.normalize_effort(cfg["reasoning_effort"])
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}") from None
+        else:
+            try:
+                svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
         if svc.config_effort:
             print(f"[strata] thinking level: {svc.config_effort} (reasoning_effort in the config; a request, or the "
                   "Chat settings shared with other apps, can set its own)", flush=True)
