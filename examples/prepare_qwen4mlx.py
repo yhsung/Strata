@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate the pinned HF snapshot and prepare external Qwen4-MLX assets."""
 
+import argparse
 import importlib.util
 import hashlib
 import json
@@ -40,6 +41,24 @@ def write_once(path, content):
     finally:
         Path(temporary).unlink(missing_ok=True)
 
+
+def write_serve_config(path, data):
+    """Update only a previously generated config's stale tokenizer location."""
+    path = Path(path)
+    encoded = (json.dumps(data, indent=2) + "\n").encode()
+    if not path.exists():
+        write_once(path, encoded)
+        return
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise FileExistsError(f"refusing to overwrite {path} with different content")
+    if not isinstance(existing, dict):
+        raise FileExistsError(f"refusing to overwrite {path} with different content")
+    existing["tokenizer"] = data["tokenizer"]
+    if existing != data:
+        raise FileExistsError(f"refusing to overwrite {path} with different content")
+    path.write_bytes(encoded)
 
 def read_sample(path, name, shape, dtype, rows):
     if dtype == "U32":
@@ -224,10 +243,12 @@ def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=Non
         "model_name": MODEL_NAME,
         "eos_token_id": [248046, 248044],
     }
-    write_once(assets / "oracle.py", (Path(__file__).resolve().parents[1] / "engine" / "metal" / "tests" / "qwen4mlx_oracle.py").read_bytes())
+    oracle = assets / "oracle.py"
+    if not oracle.exists():
+        write_once(oracle, (Path(__file__).resolve().parents[1] / "engine" / "metal" / "tests" / "qwen4mlx_oracle.py").read_bytes())
     for name, extra in (("config.json", []), ("serve-resident.json", []), ("serve-stream.json", ["--stream", "--arena-gb", "4"])):
         data = {**common, "args": common["args"] + extra}
-        write_once(assets / name, (json.dumps(data, indent=2) + "\n").encode())
+        write_serve_config(assets / name, data)
     return assets
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
