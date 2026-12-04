@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <bit>
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <fstream>
 #include <iterator>
@@ -57,6 +60,27 @@ int main() {
         expect(ple_weight->shape == std::vector<uint64_t>{10000019, 16} &&
                ple_scales->shape == std::vector<uint64_t>{10000019, 2} &&
                ple_biases->shape == std::vector<uint64_t>{10000019, 2}, "PLE stacked tensor shapes");
+        std::array<uint32_t, 16> ple_packed{};
+        std::array<uint16_t, 2> ple_scale_words{}, ple_bias_words{};
+        std::memcpy(ple_packed.data(), ple_weight->data, sizeof(ple_packed));
+        std::memcpy(ple_scale_words.data(), ple_scales->data, sizeof(ple_scale_words));
+        std::memcpy(ple_bias_words.data(), ple_biases->data, sizeof(ple_bias_words));
+        const auto ple_quant = reader->quant_spec("model.layers.1.ple.ple_embedding.ngram_embedding.0.weight");
+        expect(ple_quant.bits == 4 && ple_quant.scale_type == qwen4mlx::ScaleType::BF16, "PLE quant spec");
+        const auto ple_actual = qwen4mlx::affine::dequant(ple_packed.data(), ple_scale_words.data(), ple_bias_words.data(),
+                                                          ple_quant.scale_type, ple_quant.bits, ple_quant.group, 64);
+        const uint32_t ple_expected_bits[64] = {
+            0x3e910000u, 0x3e5a0000u, 0x3d910000u, 0x3efe0000u, 0xbd910000u, 0x3e110000u, 0x3e5a0000u, 0xbe910000u,
+            0xbeb50000u, 0xbf110000u, 0xbe110000u, 0x3e5a0000u, 0xbe5a0000u, 0x00000000u, 0xbeda0000u, 0xbd910000u,
+            0x3e110000u, 0x3e910000u, 0x3e110000u, 0xbd910000u, 0xbe110000u, 0x3d910000u, 0xbe5a0000u, 0xbe5a0000u,
+            0x3eb50000u, 0xbf110000u, 0x3efe0000u, 0xbe5a0000u, 0x00000000u, 0xbe910000u, 0xbeb50000u, 0xbf110000u,
+            0x3efe0000u, 0x3d910000u, 0x00000000u, 0xbd910000u, 0x3e110000u, 0xbefe0000u, 0xbe5a0000u, 0x3e910000u,
+            0xbefe0000u, 0xbd910000u, 0xbe5a0000u, 0xbeb50000u, 0xbeda0000u, 0xbefe0000u, 0xbe110000u, 0xbe110000u,
+            0x3eb50000u, 0x00000000u, 0x00000000u, 0x3e5a0000u, 0xbe110000u, 0x3d910000u, 0x00000000u, 0x3d910000u,
+            0x3e110000u, 0x00000000u, 0xbe910000u, 0x3efe0000u, 0xbeb50000u, 0x3e110000u, 0x3e910000u, 0xbd910000u};
+        for (size_t i = 0; i < ple_actual.size(); ++i)
+            expect(std::bit_cast<uint32_t>(ple_actual[i]) == ple_expected_bits[i],
+                   "real PLE BF16 affine output bitwise matches MLX FP32 oracle");
 
         std::array<uint32_t, 16> packed{};
         uint16_t scale = 0, bias = 0;
@@ -90,6 +114,9 @@ int main() {
             }
         }
         expect(reader->max_buffer_length() == 41747087360ULL, "device maxBufferLength recorded");
+        expect(reader->tensor_count() == 2271, "all indexed text tensors loaded");
+        expect(reader->shard_count() == 7 && reader->complete(), "all seven text shards loaded completely");
+        expect(reader->largest_tensor_bytes() == 640021696ULL, "largest tensor size");
         std::printf("loaded %zu text tensors from %zu/7 text shards (complete=%s); largest tensor=%llu bytes, device.maxBufferLength=%llu bytes\n",
                     reader->tensor_count(), reader->shard_count(), reader->complete() ? "yes" : "no",
                     static_cast<unsigned long long>(reader->largest_tensor_bytes()),
@@ -100,6 +127,24 @@ int main() {
         expect(down.bits == 5 && down.scale_type == qwen4mlx::ScaleType::BF16, "routed down projection override");
         expect(reader->find("vision_tower.patch_embed.weight") == nullptr, "vision tensors excluded");
         expect(reader->find("not.a.tensor") == nullptr, "unknown tensor lookup");
+        const auto temp_dir = std::filesystem::temp_directory_path() /
+            ("qwen4mlx-missing-shard-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directory(temp_dir);
+        const std::filesystem::path snapshot(QWEN4MLX_TEST_MODEL_DIR);
+        std::filesystem::create_symlink(snapshot / "config.json", temp_dir / "config.json");
+        std::filesystem::create_symlink(snapshot / "model.safetensors.index.json", temp_dir / "model.safetensors.index.json");
+        constexpr const char* missing_shard = "model-00002-of-00007.safetensors";
+        for (int i = 1; i <= 7; ++i) {
+            char shard[40];
+            std::snprintf(shard, sizeof(shard), "model-%05d-of-00007.safetensors", i);
+            if (std::string(shard) != missing_shard)
+                std::filesystem::create_symlink(snapshot / shard, temp_dir / shard);
+        }
+        std::string missing_err;
+        const auto missing_reader = qwen4mlx::Reader::open(temp_dir.string(), &missing_err);
+        std::filesystem::remove_all(temp_dir);
+        expect(!missing_reader && missing_err.find(missing_shard) != std::string::npos,
+               "missing required text shard rejected with filename");
         std::puts("qwen4mlx reader test passed");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "qwen4mlx reader test failed: %s\n", e.what());

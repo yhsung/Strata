@@ -211,6 +211,10 @@ std::unique_ptr<Reader> Reader::open(const std::string& dir, std::string* err) {
 
         std::vector<std::string> expected_shards;
         const auto index = read_index(root / "model.safetensors.index.json", &expected_shards);
+        for (const auto& shard_name : expected_shards) {
+            if (!std::filesystem::exists(root / shard_name))
+                throw std::runtime_error("missing required text shard: " + shard_name);
+        }
         std::unordered_map<std::string, size_t> actual_per_shard;
         size_t present_shards = 0;
         for (const auto& shard_name : expected_shards) {
@@ -219,8 +223,8 @@ std::unique_ptr<Reader> Reader::open(const std::string& dir, std::string* err) {
             const auto path = root / shard_name;
             shard->fd = ::open(path.c_str(), O_RDONLY);
             if (shard->fd < 0) {
-                if (errno == ENOENT) continue;
-                throw std::runtime_error("cannot open shard " + path.string());
+                if (errno == ENOENT) throw std::runtime_error("missing required text shard: " + shard_name);
+                throw std::runtime_error("cannot open required text shard: " + path.string());
             }
             struct stat st {};
             if (fstat(shard->fd, &st) != 0 || st.st_size < 8)
