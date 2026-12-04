@@ -8,7 +8,7 @@
 
 namespace qwen4mlx {
 
-std::vector<uint64_t> ple_ngram_rows(const int32_t* tokens, size_t count, int32_t eos_token = 248046);
+std::vector<uint64_t> ple_ngram_rows(const int32_t* tokens, size_t count, int32_t eos_token = 248044);
 
 class Qwen4MlxMetalEngine {
 public:

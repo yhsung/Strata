@@ -14,12 +14,12 @@ void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(mes
 
 int main() {
     try {
-        const std::vector<int32_t> ids{2, 1000, 248046, 1001, 1002};
-        const std::vector<uint64_t> rows = qwen4mlx::ple_ngram_rows(ids.data(), ids.size(), 248046);
+        const std::vector<int32_t> ids{2, 1000, 248044, 1001, 1002};
+        const std::vector<uint64_t> rows = qwen4mlx::ple_ngram_rows(ids.data(), ids.size(), 248044);
         check(rows.size() == ids.size() * 16, "PLE row count");
         const uint64_t reference[] = {
-            8843060,5847408,7205277,3431783,1979392,9368798,4716307,6418472,
-            8233227,8976425,621063,974419,2405061,1449562,7905263,8100870
+            2292733,3034235,1885110,1230738,2896893,8410515,7496715,439729,
+            1163667,6059649,162968,4669486,4970986,7604420,9545969,4666215
         };
         for (size_t h = 0; h < 16; ++h) {
             if (rows[h] != reference[h]) std::printf("PLE mismatch h=%zu got=%llu want=%llu\n", h,
