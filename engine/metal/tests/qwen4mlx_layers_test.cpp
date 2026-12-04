@@ -337,22 +337,52 @@ void indexer_gpu(mtl::Context& c, const mtl::Pipeline& pool, const mtl::Pipeline
             }
         }
     }
-    const uint32_t pad_case = 1, kv_case = 2052, blocks_case = kv_case / 4, offset_case = 7;
-    auto pad_buffer = upload(c, std::vector<uint32_t>{pad_case});
-    std::vector<float> scores_case(blocks_case);
-    for (uint32_t b = 0; b < blocks_case; ++b) scores_case[b] = float(b);
-    scores_case[1] = 1000.0f;
+    constexpr uint32_t batch_case = 2, seq_case = 8, kv_case = 2052;
+    constexpr uint32_t blocks_case = kv_case / 4, offset_case = 7;
+    const std::vector<uint32_t> pads_case{1, 3};
+    auto pad_buffer = upload(c, pads_case);
+    std::vector<float> scores_case(size_t(batch_case) * seq_case * blocks_case);
+    for (size_t i = 0; i < scores_case.size(); ++i) scores_case[i] = float(i % blocks_case);
     auto score_buffer = upload(c, scores_case);
-    std::vector<uint8_t> selected_case(blocks_case + 1), keep_case(kv_case);
+    std::vector<uint8_t> selected_case(size_t(batch_case) * seq_case * (blocks_case + 1));
+    std::vector<uint8_t> keep_case(size_t(batch_case) * seq_case * kv_case);
     auto selected_buffer = upload(c, selected_case), keep_buffer = upload(c, keep_case);
-    SelectArgs select_args{1, 1, blocks_case, kv_case, offset_case};
-    ExpandArgs expand_args{1, 1, blocks_case, kv_case, offset_case};
-    c.run({dispatch(select, {mtl::Arg::B(score_buffer), mtl::Arg::B(selected_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(select_args)}, 1, 1, 1, 32),
-           dispatch(expand, {mtl::Arg::B(selected_buffer), mtl::Arg::B(keep_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(expand_args)}, (kv_case + 127) / 128, 1, 1, 128)});
-    check(selected_buffer.as<uint8_t>()[0] == 1 && selected_buffer.as<uint8_t>()[1] == 0 &&
-          selected_buffer.as<uint8_t>()[blocks_case] == 1, "left-padded sparse selection has one full block and an own tail");
-    for (uint32_t t = 0; t < kv_case; ++t)
-        check(keep_buffer.as<uint8_t>()[t] == uint8_t(t >= 1 && t <= 7), "left-padded sparse own partial block visibility");
+    SelectArgs select_args{batch_case, seq_case, blocks_case, kv_case, offset_case};
+    ExpandArgs expand_args{batch_case, seq_case, blocks_case, kv_case, offset_case};
+    c.run({dispatch(select, {mtl::Arg::B(score_buffer), mtl::Arg::B(selected_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(select_args)},
+                    batch_case * seq_case, 1, 1, 32),
+           dispatch(expand, {mtl::Arg::B(selected_buffer), mtl::Arg::B(keep_buffer), mtl::Arg::B(pad_buffer), mtl::Arg::V(expand_args)},
+                    (kv_case + 127) / 128, batch_case * seq_case, 1, 128)});
+    std::vector<uint8_t> expected_selected(selected_case.size()), expected_keep(keep_case.size());
+    uint32_t row0_ncomplete = 0, row1_ncomplete = 0;
+    bool row0_own_tail = false, row1_own_tail = false;
+    for (uint32_t b = 0; b < batch_case; ++b) for (uint32_t s = 0; s < seq_case; ++s) {
+        const uint32_t row = b * seq_case + s, qpos = offset_case + s, pad = pads_case[b];
+        const uint32_t content_len = qpos >= pad ? qpos - pad + 1 : 0;
+        const uint32_t n_complete = std::min(content_len / 4, blocks_case);
+        const bool own_tail = qpos >= pad + n_complete * 4;
+        if (b == 0 && s == 1) { row0_ncomplete = n_complete; row0_own_tail = own_tail; }
+        if (b == 1 && s == 1) { row1_ncomplete = n_complete; row1_own_tail = own_tail; }
+        const size_t selected_row = size_t(row) * (blocks_case + 1);
+        std::fill(expected_selected.begin() + selected_row,
+                  expected_selected.begin() + selected_row + n_complete, uint8_t(1));
+        expected_selected[selected_row + blocks_case] = uint8_t(own_tail);
+        for (uint32_t t = 0; t < kv_case; ++t) {
+            bool visible = false;
+            if (t >= pad && t <= qpos) {
+                if (t < pad + n_complete * 4)
+                    visible = expected_selected[selected_row + (t - pad) / 4] != 0;
+                else visible = own_tail;
+            }
+            expected_keep[size_t(row) * kv_case + t] = uint8_t(visible);
+        }
+    }
+    check(row0_ncomplete == 2 && row1_ncomplete == 1 && row0_own_tail != row1_own_tail,
+          "differing left pads change content-relative complete blocks and own-tail visibility");
+    check(std::equal(expected_selected.begin(), expected_selected.end(), selected_buffer.as<uint8_t>()),
+          "batched left-padded sparse block selection");
+    check(std::equal(expected_keep.begin(), expected_keep.end(), keep_buffer.as<uint8_t>()),
+          "batched left-padded sparse token expansion");
 }
 
 void attention_gpu(mtl::Context& c, const mtl::Pipeline& attn) {
