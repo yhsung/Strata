@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate the pinned HF snapshot and prepare external Qwen4-MLX assets."""
 
-import argparse
+import importlib.util
 import hashlib
 import json
 import math
@@ -164,6 +164,23 @@ def validate_snapshot(snapshot, revision=REVISION):
     return config, entries, "\n".join(manifest) + "\n", largest, affine_sample
 
 
+def build_tokenizer_pack(snapshot, out_dir, chat_template):
+    """Build the Strata serve tokenizer pack from the pinned HF tokenizer files."""
+    root = Path(__file__).resolve().parents[1]
+    script = root / "terminal" / "tools" / "qwen4mlx_tokenizer.py"
+    spec = importlib.util.spec_from_file_location("qwen4mlx_tokenizer", script)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load tokenizer pack converter: {script}")
+    converter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(converter)
+    out_dir = Path(out_dir)
+    with tempfile.TemporaryDirectory(prefix="qwen4mlx-tokenizer-") as temp:
+        generated = Path(temp) / "pack"
+        converter.convert_files(Path(snapshot) / "tokenizer.json", Path(chat_template), generated)
+        for name in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+            write_once(out_dir / name, (generated / name).read_bytes())
+
+
 def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=None, max_buffer_length=None):
     snapshot, assets = Path(snapshot).resolve(), Path(assets)
     _, shard_hashes, manifest, largest, affine_sample = validate_snapshot(snapshot, revision)
@@ -183,6 +200,7 @@ def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=Non
         write_once(tokenizer / name, (snapshot / name).read_bytes())
     if chat_template is None:
         chat_template = snapshot / "chat_template.jinja"
+    build_tokenizer_pack(snapshot, assets / "tokenizer-pack", Path(chat_template))
     write_once(tokenizer / "chat_template.jinja", Path(chat_template).read_bytes())
     write_once(assets / "tensor_manifest.tsv", manifest.encode())
     write_once(assets / "shard_hashes.json", (json.dumps(shard_hashes, indent=2) + "\n").encode())
@@ -202,7 +220,7 @@ def prepare_assets(snapshot, assets=ASSETS, revision=REVISION, chat_template=Non
         "arch": "qwen4_moe",
         "exe": str(Path(__file__).resolve().parents[1] / "engine" / "build-metal" / "strata-qwen4mlx-metal"),
         "args": ["--native", str(model_link), "--max-context", "8192"],
-        "tokenizer": str(tokenizer),
+        "tokenizer": str(assets / "tokenizer-pack"),
         "model_name": MODEL_NAME,
         "eos_token_id": [248046, 248044],
     }

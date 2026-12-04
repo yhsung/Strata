@@ -112,6 +112,45 @@ def test_existing_asset_with_different_content_is_not_overwritten(tmp_path):
     assert target.read_text() == "user data"
 
 
+def test_prepare_assets_points_at_loadable_strata_tokenizer_pack(tmp_path, monkeypatch):
+    import sys
+
+    snapshot = make_snapshot(tmp_path / "snapshot")
+    assets = tmp_path / "assets"
+    monkeypatch.setattr(
+        prepare,
+        "get_device_info",
+        lambda: {"device_name": "test", "max_buffer_length": 4096},
+        raising=False,
+    )
+
+    def make_pack(snapshot, out_dir, chat_template):
+        out_dir.mkdir(parents=True)
+        (out_dir / "vocab.json").write_text('{"a":0,"b":1}', encoding="utf-8")
+        (out_dir / "merges.txt").write_text("a b", encoding="utf-8")
+        (out_dir / "token_type.json").write_text("[1,1]", encoding="utf-8")
+        (out_dir / "tokenizer.json").write_text('{"pre":"qwen35","special_ids":{}}', encoding="utf-8")
+        (out_dir / "chat_template.jinja").write_text("template", encoding="utf-8")
+
+    monkeypatch.setattr(prepare, "build_tokenizer_pack", make_pack, raising=False)
+    prepare.prepare_assets(snapshot, assets, max_buffer_length=4096)
+
+    expected = (assets / "tokenizer-pack").resolve()
+    for name in ("config.json", "serve-resident.json", "serve-stream.json"):
+        config = json.loads((assets / name).read_text())
+        assert Path(config["tokenizer"]) == expected
+    assert all((expected / name).is_file() for name in
+               ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json"))
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "terminal"))
+    try:
+        from serve.server import load_serve_tokenizer
+        tokenizer = load_serve_tokenizer({"arch": "qwen4_moe"}, expected)
+    finally:
+        sys.path.pop(0)
+    assert tokenizer.decode([0]) == "a"
+
+
 def test_prepare_assets_is_idempotent_and_keeps_hf_template(tmp_path, monkeypatch):
     snapshot = make_snapshot(tmp_path / "snapshot")
     assets = tmp_path / "assets"
@@ -121,6 +160,14 @@ def test_prepare_assets_is_idempotent_and_keeps_hf_template(tmp_path, monkeypatc
         lambda: {"device_name": "test", "max_buffer_length": 4096},
         raising=False,
     )
+    def make_pack(snapshot, out_dir, chat_template):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "vocab.json").write_text('{"a":0}', encoding="utf-8")
+        (out_dir / "merges.txt").write_text("", encoding="utf-8")
+        (out_dir / "token_type.json").write_text("[1]", encoding="utf-8")
+        (out_dir / "tokenizer.json").write_text('{"pre":"qwen35"}', encoding="utf-8")
+        (out_dir / "chat_template.jinja").write_bytes(Path(chat_template).read_bytes())
+    monkeypatch.setattr(prepare, "build_tokenizer_pack", make_pack, raising=False)
 
     prepare.prepare_assets(snapshot, assets, chat_template=None, max_buffer_length=4096)
     first_config = (assets / "config.json").read_bytes()
