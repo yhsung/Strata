@@ -32,12 +32,16 @@ import numpy as np
 
 
 def cases():
+    dense = {f"dense-{n}": [2] + [1000 + ((i * 17) % 503) for i in range(n - 1)]
+             for n in (1023, 1024, 1025)}
+    sparse = {f"sparse-{n}": [2] + [1000 + ((i * 17) % 503) for i in range(n - 1)]
+              for n in (2049, 2052, 4096, 4100)}
     return {
         "short-1": [2],
         "short-3": [2, 1000, 1001],
         "short-32": [2] + [1000 + ((i * 17) % 503) for i in range(31)],
-        **{f"sparse-{n}": [2] + [1000 + ((i * 17) % 503) for i in range(n - 1)]
-           for n in (2049, 2052, 4096, 4100)},
+        **dense,
+        **sparse,
     }
 
 
@@ -64,12 +68,12 @@ def compare(ref_path, got_path):
 def run(args):
     args.artifacts.mkdir(parents=True, exist_ok=True)
     report = {"model": str(args.model), "oracle": str(args.oracle), "engine": str(args.engine), "cases": {}}
-    if args.max_context < 4100:
-        raise ValueError("--max-context must be >= 4100")
+    if args.max_context < 1:
+        raise ValueError("--max-context must be >= 1")
     max_context = args.max_context
     for name, ids in cases().items():
         if len(ids) > max_context:
-            raise ValueError("--max-context must be >= 4100")
+            raise ValueError("--max-context must be >= token count")
         oracle_out = args.artifacts / f"{name}.oracle.f32"
         engine_out = args.artifacts / f"{name}.engine.f32"
         cmd_oracle = [sys.executable, str(args.oracle), "--model", str(args.model), "--ids",
@@ -106,8 +110,8 @@ def main():
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--max-context", required=True, type=int)
     args = parser.parse_args()
-    if args.max_context < 4100:
-        parser.error("--max-context must be >= 4100")
+    if args.max_context < 1:
+        parser.error("--max-context must be >= 1")
     if not args.model.is_dir() or not args.engine.is_file() or not args.oracle.is_file():
         parser.error("model directory, engine binary, and oracle script must exist")
     run(args)

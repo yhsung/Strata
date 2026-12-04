@@ -270,7 +270,7 @@ target_compile_definitions(strata-qwen4mlx-metal PRIVATE STRATA_METAL_ROOT_DIR="
 target_link_libraries(strata-qwen4mlx-metal PRIVATE strata_qwen4mlx_metal)
 
 add_executable(qwen4mlx_engine_test tests/qwen4mlx_engine_test.cpp)
-target_compile_definitions(qwen4mlx_engine_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(qwen4mlx_engine_test PRIVATE STRATA_METAL_ROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}" QWEN4MLX_TEST_MODEL_DIR="${QWEN4MLX_MODEL_DIR}")
 target_include_directories(qwen4mlx_engine_test PRIVATE src)
 target_link_libraries(qwen4mlx_engine_test PRIVATE strata_qwen4mlx_metal mtl_rt)
 add_test(NAME qwen4mlx_engine_test COMMAND qwen4mlx_engine_test)

@@ -1,9 +1,12 @@
 #include "qwen4mlx/qwen4mlx_metal.h"
+#include "qwen4mlx/safetensors.h"
+#include "qwen4mlx/affine.h"
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cmath>
 
 namespace {
 void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -24,11 +27,39 @@ int main() {
             check(rows[h] == reference[h], "PLE per-head direct reference row");
         }
 
+#ifdef QWEN4MLX_TEST_MODEL_DIR
+        std::string reader_error;
+        auto reader = qwen4mlx::Reader::open(QWEN4MLX_TEST_MODEL_DIR, &reader_error);
+        check(reader != nullptr, reader_error.c_str());
+        const qwen4mlx::Tensor* ple_weight = reader->find("model.layers.1.ple.ple_embedding.ngram_embedding.0.weight");
+        const qwen4mlx::Tensor* ple_scales = reader->find("model.layers.1.ple.ple_embedding.ngram_embedding.0.scales");
+        const qwen4mlx::Tensor* ple_biases = reader->find("model.layers.1.ple.ple_embedding.ngram_embedding.0.biases");
+        check(ple_weight && ple_scales && ple_biases, "real PLE checkpoint tensors present");
+        const uint64_t row = rows[0];
+        const uint32_t* packed = reinterpret_cast<const uint32_t*>(ple_weight->data) + row * 16;
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(ple_scales->data) + row * 2;
+        const uint16_t* biases = reinterpret_cast<const uint16_t*>(ple_biases->data) + row * 2;
+        const auto ple_values = qwen4mlx::affine::dequant(packed, scales, biases,
+                                                          qwen4mlx::ScaleType::BF16, 4, 64, 128);
+        check(ple_values.size() == 128 && std::isfinite(ple_values[0]), "real PLE row dequantizes finitely");
+#endif
+#ifdef QWEN4MLX_TEST_MODEL_DIR
         qwen4mlx::Qwen4MlxMetalEngine engine;
         std::string error;
-        check(!engine.open("/definitely/not/a/model", 4100, error), "invalid model must fail");
-        check(error.find("empty") == std::string::npos || !error.empty(), "invalid model reports an error");
-
+        check(engine.open(QWEN4MLX_TEST_MODEL_DIR, 1024, error), error.c_str());
+        engine.reset();
+        const int32_t prompt[] = {2};
+        const float* logits = nullptr;
+        check(engine.forward_chunk(prompt, 1, logits, error), error.c_str());
+        check(logits != nullptr, "real forward returns final logits");
+        bool finite = true;
+        for (size_t i = 0; i < 248320; ++i) if (!std::isfinite(logits[i])) { finite = false; break; }
+        check(finite, "real forward logits are finite");
+#else
+        qwen4mlx::Qwen4MlxMetalEngine engine;
+        std::string error;
+        check(!engine.open("/definitely/not/a/model", 1024, error), "1024 invalid model must fail");
+#endif
         std::puts("qwen4mlx engine API and PLE reference passed");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "qwen4mlx_engine_test: %s\n", e.what());

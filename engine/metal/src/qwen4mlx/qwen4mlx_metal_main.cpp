@@ -27,7 +27,7 @@ std::vector<int32_t> parse_tokens(const std::string& text) {
 int main(int argc, char** argv) {
     std::string native, tokens_text, dump;
     int n = -1;
-    int max_context = 4100;
+    int max_context = 0;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--native" && i + 1 < argc) native = argv[++i];
@@ -41,10 +41,11 @@ int main(int argc, char** argv) {
         std::cerr << "usage: " << argv[0] << " --native DIR --tokens CSV --dump-logits FILE --n N --max-context N\n";
         return 2;
     }
-    if (max_context < 4100) { std::cerr << "--max-context must be >= 4100\n"; return 2; }
+    if (max_context < 1) { std::cerr << "--max-context must be >= 1\n"; return 2; }
     std::vector<int32_t> tokens = parse_tokens(tokens_text);
     if (tokens.empty()) { std::cerr << "invalid --tokens CSV\n"; return 2; }
     if (n >= 0 && n != static_cast<int>(tokens.size())) { std::cerr << "--n does not match token count\n"; return 2; }
+    if (max_context < static_cast<int>(tokens.size())) { std::cerr << "--max-context must be >= token count\n"; return 2; }
 
     qwen4mlx::Qwen4MlxMetalEngine engine;
     std::string error;
